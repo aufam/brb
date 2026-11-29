@@ -112,11 +112,10 @@ struct brb::Context {
     friend Engine;
 
     std::shared_ptr<tcp_stream> stream;
-    flat_buffer                 buffer;             ///< request buffer
-    URL                         url;                ///< parsed url from request header
-    std::string                 url_path;           ///< string view to decoded url path
-    std::string                 multipart_boundary; ///< parsed multipart_boundary
-    std::string_view            matched_path;       ///< currently matched path that being processed by a handler
+    flat_buffer                 buffer;       ///< request buffer
+    URL                         url;          ///< parsed url from request header
+    std::string                 url_path;     ///< string view to decoded url path
+    std::string_view            matched_path; ///< currently matched path that being processed by a handler
 
     /// set local variable for this context
     template <typename T>
@@ -287,7 +286,7 @@ struct brb::Context {
     /// @throws boost::system::system_error if the asynchronous write fails.
     awaitable<void> write_response();
 
-    void match(const Router &r);
+    size_t match(const Router &r);
 
 private:
     using empty_parser_t  = request_parser<empty_body>;
@@ -435,7 +434,6 @@ export namespace brb::middlewares {
     struct request_reader {
         bool string_body = false;
         bool file_body   = false;
-        bool temp_file   = false;
 
         awaitable<void> operator()(Context &) const;
     };
@@ -451,6 +449,16 @@ export namespace brb::middlewares {
         std::vector<std::string> content_types;
         Handler                  on_unsupported = nullptr; ///< 415 if null
 
+        awaitable<void> operator()(Context &) const;
+    };
+
+    struct logger {
+        void log(Context &, std::string_view msg) const;
+
+        awaitable<void> operator()(Context &) const;
+    };
+
+    struct recover {
         awaitable<void> operator()(Context &) const;
     };
 

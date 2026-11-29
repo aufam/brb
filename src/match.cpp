@@ -18,7 +18,7 @@ auto brb::Context::next() -> awaitable<void> {
     co_await fn(*this);
 }
 
-void brb::Context::match(const Router &r) {
+size_t brb::Context::match(const Router &r) {
     PathCursor    cursor(url_path);
     const Router *node = &r;
 
@@ -54,4 +54,6 @@ void brb::Context::match(const Router &r) {
 
         break;
     }
+
+    return handlers.size();
 }

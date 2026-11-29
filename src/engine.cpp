@@ -7,8 +7,6 @@ module;
 
 module brb;
 
-static std::string get_multipart_boundary(std::string_view);
-
 auto brb::Engine::handle(std::shared_ptr<tcp_stream> stream, boost::optional<uint64_t> body_limit) const -> awaitable<bool> {
     Context c;
     c.stream     = stream;
@@ -28,9 +26,8 @@ auto brb::Engine::handle(std::shared_ptr<tcp_stream> stream, boost::optional<uin
         co_return c.keep_alive();
     }
 
-    c.url                = *url;
-    c.url_path           = url->path();
-    c.multipart_boundary = get_multipart_boundary(req[brb::http::field::content_type]);
+    c.url      = *url;
+    c.url_path = url->path();
 
     c.match(*this);
     c.handlers.push_back({"", [this](Context &c) -> awaitable<void> { co_await not_found(c); }});
@@ -146,104 +143,4 @@ void brb::Engine::close() {
         boost::system::error_code ec;
         s->close(brb::ws::close_code::normal, ec);
     }
-}
-
-std::string get_multipart_boundary(std::string_view content_type) {
-    const auto                 value  = content_type;
-    constexpr std::string_view prefix = "multipart/";
-
-    // Must be multipart/*.
-    if (value.size() < prefix.size())
-        return {};
-
-    auto media_type = value.substr(0, prefix.size());
-
-    for (std::size_t i = 0; i < media_type.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(media_type[i])) != std::tolower(static_cast<unsigned char>(prefix[i])))
-            return {};
-    }
-
-    // The media type may contain a subtype (e.g. `multipart/form-data`);
-    // limit parsing to the parameters after the first ';'.
-    const auto semicolon = value.find(';');
-
-    if (semicolon == std::string_view::npos)
-        return {};
-
-    // Find `boundary=`.
-    std::string_view parameters = value.substr(semicolon);
-
-    while (!parameters.empty()) {
-        // Skip whitespace and semicolons.
-        while (!parameters.empty() &&
-               (parameters.front() == ';' || std::isspace(static_cast<unsigned char>(parameters.front())))) {
-            parameters.remove_prefix(1);
-        }
-
-        if (parameters.empty())
-            break;
-
-        auto equal = parameters.find('=');
-
-        if (equal == std::string_view::npos)
-            break;
-
-        auto name = parameters.substr(0, equal);
-
-        // Trim whitespace around parameter name.
-        while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back())))
-            name.remove_suffix(1);
-
-        std::size_t name_begin = 0;
-
-        while (name_begin < name.size() && std::isspace(static_cast<unsigned char>(name[name_begin])))
-            ++name_begin;
-
-        name.remove_prefix(name_begin);
-
-        parameters.remove_prefix(equal + 1);
-
-        // Find the end of this parameter.
-        std::size_t end = 0;
-
-        if (!parameters.empty() && parameters.front() == '"') {
-            // Quoted value.
-            parameters.remove_prefix(1);
-
-            end = parameters.find('"');
-
-            if (end == std::string_view::npos)
-                return {};
-
-            auto value = parameters.substr(0, end);
-
-            if (name.size() == 8 && std::equal(name.begin(), name.end(), "boundary", [](char a, char b) {
-                    return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-                })) {
-                return std::string(value);
-            }
-
-            parameters.remove_prefix(end + 1);
-        } else {
-            end = parameters.find(';');
-
-            auto parameter = parameters.substr(0, end == std::string_view::npos ? parameters.size() : end);
-
-            while (!parameter.empty() && std::isspace(static_cast<unsigned char>(parameter.back())))
-                parameter.remove_suffix(1);
-
-            if (name.size() == 8 && std::equal(name.begin(), name.end(), "boundary", [](char a, char b) {
-                    return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-                })) {
-                return std::string(parameter);
-            }
-
-            if (end == std::string_view::npos)
-                break;
-
-            parameters.remove_prefix(end);
-        }
-    }
-
-    return {};
 }
