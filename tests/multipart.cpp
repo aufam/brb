@@ -30,6 +30,12 @@ TEST(multipart, form_data) {
         EXPECT_EQ(err, "");
         EXPECT_EQ(std::get<std::string>(part.body), "Hello world");
         EXPECT_TRUE(parser.done());
+
+        auto [name, params, _] = brb::parse_options_header(part.headers[brb::field::content_disposition]);
+
+        EXPECT_EQ(name, "form-data");
+        EXPECT_EQ(params["name"], "note");
+        EXPECT_EQ(params["filename"], "note.md");
     });
 
     auto handle = [](std::shared_ptr<brb::tcp_stream> client) -> brb::awaitable<void> {

@@ -78,7 +78,7 @@ void brb::middlewares::logger::log(Context &c, std::string_view msg) const {
 
 auto brb::middlewares::logger::operator()(Context &c) const -> awaitable<void> {
     const auto &req = c.req();
-    log(c, std::string(req.method_string()) + std::string(req.target()));
+    log(c, std::string(req.method_string()) + " " + std::string(req.target()));
 
     using clock      = std::chrono::steady_clock;
     const auto start = clock::now();
@@ -102,7 +102,10 @@ auto brb::middlewares::recover::operator()(Context &c) const -> awaitable<void> 
         c.res().reason(e.code().message());
     } catch (std::exception &e) {
         c.res().result(status::internal_server_error);
-        c.response_string().body() = e.what();
+        std::cerr << "recover: " << e.what() << std::endl;
+    } catch (...) {
+        c.res().result(status::internal_server_error);
+        std::cerr << "recover: " << "unknown error" << std::endl;
     }
 }
 

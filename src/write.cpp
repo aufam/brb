@@ -14,7 +14,7 @@ auto brb::Context::write_chunk(std::string_view data, bool more) -> awaitable<vo
     res.body().more = more;
 
     beast::error_code ec;
-    co_await async_write(*stream, ser);
+    co_await async_write(*stream, ser, asio::redirect_error(ec));
     if (ec && ec != error::need_buffer)
         throw boost::system::system_error(ec);
 }

@@ -90,13 +90,19 @@ auto brb::Context::response_file(const std::string &filepath) -> response<file_b
 auto brb::Context::response_buffer() -> std::pair<response<buffer_body> &, response_serializer<buffer_body> &> {
     if (auto *p = std::get_if<response<empty_body>>(&r)) {
         r = response<buffer_body>(std::move(*p));
+
+        auto &res = std::get<response<buffer_body>>(r);
+        if (!serializer)
+            serializer = std::make_unique<response_serializer<buffer_body>>(res);
+
+        return {res, *serializer};
     } else if (std::get_if<response<string_body>>(&r)) {
         throw std::runtime_error("cannot convert string body to buffer body");
     } else if (std::get_if<response<file_body>>(&r)) {
         throw std::runtime_error("cannot convert file body to buffer body");
     } else if (auto *p = std::get_if<response<buffer_body>>(&r)) {
         if (!serializer)
-            serializer = std::make_unique<::brb::response_serializer<buffer_body>>(*p);
+            serializer = std::make_unique<response_serializer<buffer_body>>(*p);
 
         return {*p, *serializer};
     }

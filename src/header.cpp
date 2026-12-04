@@ -5,7 +5,7 @@ module;
 
 module brb;
 
-brb::ParsedOptionsHeader brb::parse_options_header(std::string_view sv) noexcept {
+brb::ParsedOptionsHeader brb::parse_options_header(std::string_view sv, bool no_value) noexcept {
     ParsedOptionsHeader result;
 
     auto skip_ows = [&] {
@@ -53,17 +53,21 @@ brb::ParsedOptionsHeader brb::parse_options_header(std::string_view sv) noexcept
     skip_ows();
 
     // Parse the primary value.
-    auto start = sv.data();
+    if (!no_value) {
+        auto start = sv.data();
 
-    while (!sv.empty() && sv.front() != ';' && sv.front() != ',')
-        sv.remove_prefix(1);
+        while (!sv.empty() && sv.front() != ';' && sv.front() != ',')
+            sv.remove_prefix(1);
 
-    auto end = sv.data();
+        auto end = sv.data();
 
-    while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
-        --end;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+            --end;
 
-    result.value = {start, static_cast<size_t>(end - start)};
+        result.value = {start, static_cast<size_t>(end - start)};
+    }
+
+    bool first_parameter = no_value;
 
     // Parse parameters.
     while (!sv.empty()) {
@@ -79,11 +83,16 @@ brb::ParsedOptionsHeader brb::parse_options_header(std::string_view sv) noexcept
             break;
         }
 
-        if (sv.front() != ';')
+        if (sv.front() == ';') {
+            sv.remove_prefix(1);
+            skip_ows();
+        } else if (first_parameter) {
+            first_parameter = false;
+        } else {
             break;
+        }
 
-        sv.remove_prefix(1);
-        skip_ows();
+        first_parameter = false;
 
         // Parameter name.
         auto name_start = sv.data();

@@ -3,6 +3,7 @@ module;
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <boost/url.hpp>
+#include <filesystem>
 
 export module brb;
 
@@ -10,8 +11,8 @@ export namespace brb {
     struct Engine;
     struct Router;
     struct Context;
-    struct SSE;
-    // struct Part;
+    struct Cookie;
+
     using Handler = std::function<boost::asio::awaitable<void>(Context &)>;
 
     extern "C++" const char *version();
@@ -30,7 +31,25 @@ export namespace brb {
     using boost::beast::flat_buffer;
 
     using boost::beast::tcp_stream;
-    using ws_stream = boost::beast::websocket::stream<tcp_stream>;
+    using ssl_stream = boost::asio::ssl::stream<boost::beast::tcp_stream>;
+    using ws_stream  = boost::beast::websocket::stream<tcp_stream>;
+    using wss_stream = boost::beast::websocket::stream<ssl_stream>;
+
+    template <bool ssl>
+    struct stream;
+
+    template <>
+    struct stream<true> {
+        using type = ssl_stream;
+    };
+
+    template <>
+    struct stream<false> {
+        using type = tcp_stream;
+    };
+
+    template <bool ssl>
+    using stream_t = typename stream<ssl>::type;
 
     using request_header  = boost::beast::http::request_header<boost::beast::http::fields>;
     using response_header = boost::beast::http::response_header<boost::beast::http::fields>;
@@ -85,28 +104,33 @@ export namespace brb {
         std::unordered_map<std::string_view, std::string> params;
         std::string_view                                  next;
     };
-    ParsedOptionsHeader parse_options_header(std::string_view sv) noexcept;
+    ParsedOptionsHeader parse_options_header(std::string_view sv, bool no_value = false) noexcept;
 
     std::string_view mime_type(std::string_view extension);
     std::string_view file_extension(std::string_view mime_type);
 } // namespace brb
 
-struct brb::SSE {
-    std::string                              event;
-    std::string                              data;
-    std::string                              id;
-    std::optional<std::chrono::milliseconds> retry;
+struct brb::Cookie {
+    enum class SameSite { Unspecified, Strict, Lax, None };
 
-    std::string dump() const;
+    std::string name;
+    std::string value;
+
+    std::string path    = "";
+    std::string domain  = "";
+    std::string expires = "";
+
+    int      max_age     = -1;
+    bool     secure      = false;
+    bool     http_only   = false;
+    SameSite same_site   = SameSite::Unspecified;
+    bool     partitioned = false;
+
+    std::unordered_map<std::string, std::string> others = {};
+
+    std::string   dump() const;
+    static Cookie parse(std::string_view);
 };
-
-// struct brb::Part {
-//     fields fields;
-//     std::string  body;
-//
-//     std::string        dump(const std::string &boundary) const;
-//     static std::string dump_end(const std::string &boundary);
-// };
 
 struct brb::Context {
     friend Engine;
@@ -235,7 +259,50 @@ struct brb::Context {
         vary(to_string(value));
     }
 
-    awaitable<SSE> parse_sse();
+    std::string cookie(std::string_view name) const {
+        auto cookie = Cookie::parse(req()[field::cookie]);
+        if (cookie.name == name)
+            return cookie.value;
+
+        return "";
+    }
+
+    void set_cookie(const Cookie &cookie) {
+        res().set(field::set_cookie, cookie.dump());
+    }
+
+    awaitable<void> render_string(status status, std::string body, std::string_view content_type) {
+        auto &res = response_string();
+        res.result(status);
+        res.set(brb::field::content_type, content_type);
+        res.body() = std::move(body);
+        co_await write_response();
+    }
+
+    awaitable<void> render_file(status status, std::filesystem::path path, std::string_view content_type) {
+        auto &res = response_file(path.string());
+        res.result(status);
+        res.set(brb::field::content_type, content_type.empty() ? mime_type(path.extension().string()) : content_type);
+        co_await write_response();
+    }
+
+    awaitable<void> redirect(std::string_view location, status status = status::see_other) {
+        res().set(brb::field::location, location);
+        res().result(status);
+        co_await write_response();
+    }
+
+    awaitable<void>
+    JSON(std::string body, status status = status::ok, std::string_view content_type = "application/json; charset=utf-8") {
+        co_await render_string(status, std::move(body), content_type);
+    }
+
+    awaitable<void>
+    HTML(std::string body, status status = status::ok, std::string_view content_type = "text/html; charset=utf-8") {
+        co_await render_string(status, std::move(body), content_type);
+    }
+
+    // awaitable<SSE> parse_sse();
     // awaitable<Part> parse_multipart();
 
     /// @brief Configures the response for Server-Sent Events (SSE).
@@ -304,14 +371,14 @@ private:
     size_t                                            idx     = 0;
     bool                                              aborted = false;
 
-    SSE         sse;
+    // SSE         sse;
     // Part        part;
-    std::string stream_buffer;
-
-    union {
-        int  part_state = 0;
-        bool sse_has_data;
-    };
+    // std::string stream_buffer;
+    //
+    // union {
+    //     int  part_state = 0;
+    //     bool sse_has_data;
+    // };
 };
 
 template <typename T>
@@ -453,7 +520,7 @@ export namespace brb::middlewares {
     };
 
     struct logger {
-        void log(Context &, std::string_view msg) const;
+        virtual void log(Context &, std::string_view msg) const;
 
         awaitable<void> operator()(Context &) const;
     };

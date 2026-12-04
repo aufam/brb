@@ -5,6 +5,7 @@ import brb;
 import brb.gzip;
 import brb.static_files;
 import brb.multipart;
+import brb.sse;
 import fmt;
 import cpx;
 import cpx.cli11;
@@ -110,32 +111,31 @@ int main(int argc, char **argv) {
         brb::SSE sse;
 
         // hello
-        sse.data  = "hello";
-        auto body = sse.dump();
-        co_await c.write_chunk(body, true);
+        sse = brb::SSE{.data = "hello"};
+        co_await c.write_chunk(sse.dump(), true);
 
         // world
-        sse.data = "world";
-        body     = sse.dump();
-        co_await c.write_chunk(body, false);
+        sse = brb::SSE{.data = "world"};
+        co_await c.write_chunk(sse.dump(), false);
     });
 
     engine.route(brb::http::verb::get, "/multipart", [](brb::Context &c) -> brb::awaitable<void> {
         const std::string boundary = "boundary";
         c.set_multipart_stream(boundary);
-        brb::multipart::Part part;
+
+        brb::multipart::Writer w(boundary, c);
+        brb::multipart::Part   part;
 
         // hello
-        part.headers.set(brb::http::field::content_type, "text/plain; charset=utf-8");
-        part.body = "hello";
-        co_await part.write(boundary, c);
+        part = brb::multipart::value{.type = "inline", .name = "first_word", .value = "Hello"};
+        co_await w.write(part, true);
 
         // world
-        part.body = "world";
-        co_await part.write(boundary, c);
+        part = brb::multipart::value{.type = "inline", .name = "second_word", .value = "World"};
+        co_await w.write(part, true);
 
-        part = brb::multipart::file("atachment", "README.md");
-        co_await part.write(boundary, c, false);
+        part = brb::multipart::file{.type = "atachment", .path = "README.md"};
+        co_await w.write(part, true);
     });
 
     //

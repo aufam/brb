@@ -1,6 +1,7 @@
 module;
 
 #include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
 #include <boost/beast.hpp>
 #include <filesystem>
 
@@ -89,26 +90,36 @@ size_t brb::multipart::Part::size(std::string_view boundary, bool more) const {
     return ret;
 }
 
-bool brb::multipart::Parser::done() const {
+bool brb::multipart::Parser::is_done() const {
     return state == MultipartState::Done;
 }
 
-auto brb::multipart::Parser::get() -> awaitable<std::pair<Part, std::string>> {
+auto brb::multipart::Parser::get() -> awaitable<Part> {
     char buffer[8192];
 
-    std::pair<Part, std::string> ret;
     for (;;) {
-        if (done()) {
-            ret.second = "No more multipart parts";
-            co_return std::move(ret);
+        if (is_done()) {
+            throw std::runtime_error("No more multipart parts");
         }
 
-        parser.get().body().data = buffer;
-        parser.get().body().size = sizeof(buffer);
+        auto &body = req_parser ? req_parser->get().body() : res_parser->get().body();
+        body.data  = buffer;
+        body.size  = sizeof(buffer);
 
         boost::system::error_code ec;
+        size_t                    len;
+        if (req_parser) {
+            if (stream)
+                len = co_await async_read_some(*stream, flat_buffer, *req_parser, boost::asio::redirect_error(ec));
+            else
+                len = co_await async_read_some(*ssl_stream, flat_buffer, *req_parser, boost::asio::redirect_error(ec));
+        } else {
+            if (stream)
+                len = co_await async_read_some(*stream, flat_buffer, *res_parser, boost::asio::redirect_error(ec));
+            else
+                len = co_await async_read_some(*ssl_stream, flat_buffer, *res_parser, boost::asio::redirect_error(ec));
+        }
 
-        auto len = co_await async_read_some(stream, flat_buffer, parser, boost::asio::redirect_error(ec));
         if (ec && ec != http::error::need_buffer)
             throw boost::system::system_error(ec);
 
@@ -121,11 +132,9 @@ auto brb::multipart::Parser::get() -> awaitable<std::pair<Part, std::string>> {
             continue;
 
         if (result == "ok") {
-            ret.first = std::move(part);
-            co_return std::move(ret);
+            co_return std::move(part);
         } else {
-            ret.second = std::move(result);
-            co_return std::move(ret);
+            throw std::runtime_error(result);
         }
     }
 }
@@ -138,6 +147,7 @@ std::string brb::multipart::Parser::feed(std::string_view input) {
     }
 
     buffer.append(input);
+    std::string filename;
 
     const std::string initial = "--" + boundary;
     const std::string marker  = "\n--" + boundary;
@@ -262,6 +272,10 @@ std::string brb::multipart::Parser::feed(std::string_view input) {
                             value.remove_suffix(1);
 
                         part.headers.set(name, value);
+                        if (string_to_field(name) == field::content_disposition) {
+                            auto [_, params, __] = parse_options_header(value);
+                            filename             = params["filename"];
+                        }
                     }
 
                     pos = end + (end < headers.size() ? 1 : 0);
@@ -275,6 +289,28 @@ std::string brb::multipart::Parser::feed(std::string_view input) {
         // --------------------------------------------------------
         // Part body.
         // --------------------------------------------------------
+        if (!filename.empty()) {
+            std::array<char, 32> pattern;
+            std::snprintf(pattern.data(), pattern.size(), "/tmp/brb-XXXXXX");
+
+            int fd = ::mkstemp(pattern.data());
+            if (fd == -1)
+                throw std::system_error(errno, std::generic_category());
+
+            ::close(fd);
+
+            brb::file                 f;
+            boost::system::error_code ec;
+            f.open(pattern.data(), boost::beast::file_mode::write, ec);
+
+            if (ec) {
+                ::unlink(pattern.data());
+                throw boost::system::system_error(ec);
+            }
+
+            part.body = std::move(f);
+        }
+
         if (state == MultipartState::Body) {
             const auto pos = buffer.find(marker);
 
@@ -421,11 +457,10 @@ size_t brb::multipart::size_of(const std::vector<Part> &parts, std::string_view 
     return ret;
 }
 
-auto brb::multipart::value(std::string_view type, std::string_view name, std::string value, std::string_view content_type)
-    -> Part {
+brb::multipart::value::operator Part() const {
     std::string content_disposition = std::string(type);
     if (!name.empty()) {
-        content_disposition += "; \"";
+        content_disposition += "; name=\"";
         content_disposition += name;
         content_disposition += '"';
     }
@@ -438,13 +473,7 @@ auto brb::multipart::value(std::string_view type, std::string_view name, std::st
     return part;
 }
 
-auto brb::multipart::file(
-    std::string_view      type,
-    std::filesystem::path path,
-    std::string_view      name,
-    std::string_view      filename,
-    std::string_view      content_type
-) -> Part {
+brb::multipart::file::operator Part() const {
     std::string fname = filename.empty() ? path.filename().string() : std::string(filename);
     std::string content_disposition(type);
 

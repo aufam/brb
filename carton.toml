@@ -8,12 +8,12 @@ name = "brb"
 [[bin]]
 name = "main"
 path = "src/main.cpp"
-required-features = ["cpx", "static_files", "gzip", "brotli", "zstd", "multipart"]
+required-features = ["cpx", "static_files", "gzip", "brotli", "zstd", "multipart", "sse"]
 
 [[bin]]
 name = "test"
 path = "tests/"
-required-features = ["gtest", "date", "multipart"]
+required-features = ["gtest", "date", "multipart", "sse"]
 
 [dependencies]
 boost = { version = "1.92.0", features = ["url"] }
@@ -33,6 +33,12 @@ date = {
 multipart = {
     mod = ["src/extras/multipart/lib.cppm"],
     src = ["src/extras/multipart/*.cpp"],
+    optional = true
+}
+
+sse = {
+    mod = ["src/extras/sse/lib.cppm"],
+    src = ["src/extras/sse/*.cpp"],
     optional = true
 }
 
