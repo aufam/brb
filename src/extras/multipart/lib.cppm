@@ -2,182 +2,235 @@ module;
 
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
-#include <boost/asio/ssl.hpp>
 #include <filesystem>
 
 export module brb.multipart;
 import brb;
 
 export namespace brb::multipart {
+    /// represents a multipart field
     struct Part {
         fields                          headers;
         std::variant<std::string, file> body;
 
-        size_t size(std::string_view boundary, bool more = true) const;
-
+        size_t      size(std::string_view boundary, bool more = true) const;
         std::string dump(std::string_view boundary, bool more = true) const;
     };
 
+    /// a convenient way to construct a regular name-value part
+    /// @example
+    /// @code
+    /// brb::multipart::Part part = brb::multipart::value{
+    ///     .type="form-data",
+    ///     .name="foo",
+    ///     .value="bar",
+    /// };
+    /// @endcode
     struct value {
-        std::string_view type;
-        std::string_view name = "";
-        std::string      value;
-        std::string_view content_type = "text/plain; charset=utf-8";
+        std::string_view type;                                       // multipart disposition type.
+        std::string_view name = "";                                  // optional name
+        std::string      value;                                      // multipart field body
+        std::string_view content_type = "text/plain; charset=utf-8"; // multipart field content type
 
         operator Part() const;
     };
 
+    /// a convenient way to construct a file part
+    /// @example
+    /// @code
+    /// brb::multipart::Part part = brb::multipart::file{
+    ///     .type="attachment",
+    ///     .path="path/to/file",
+    /// };
+    /// @endcode
     struct file {
-        std::string_view      type;
-        std::filesystem::path path;
-        std::string_view      name         = "";
-        std::string_view      filename     = "";
-        std::string_view      content_type = "";
+        std::string_view      type;              // multipart disposition type
+        std::filesystem::path path;              // path to file
+        std::string_view      name         = ""; // optional name
+        std::string_view      filename     = ""; // empty means auto
+        std::string_view      content_type = ""; // empty means auto
 
         operator Part() const;
     };
 
-    std::string get_boundary(const fields &headers);
-    size_t      size_of(const std::vector<Part> &parts, std::string_view boundary);
+    /// get multipart boundary from headers, empty if not found
+    std::string get_boundary(const fields &headers) noexcept {
+        auto [value, params, _] = brb::parse_options_header(headers[field::content_type]);
 
-    class Parser {
-    public:
-        template <bool isRequest>
-        Parser(tcp_stream &stream, flat_buffer &flat_buffer, parser<isRequest, buffer_body> &parser, std::string boundary)
-            : stream(&stream)
-            , flat_buffer(flat_buffer)
-            , boundary(std::move(boundary)) {
-            if constexpr (isRequest) {
-                req_parser = &parser;
-            } else {
-                res_parser = &parser;
-            }
-        }
+        if (!value.starts_with("multipart/"))
+            return {};
 
-        template <bool isRequest>
-        Parser(
-            asio::ssl::stream<tcp_stream>  &ssl_stream,
-            flat_buffer                    &flat_buffer,
-            parser<isRequest, buffer_body> &parser,
-            std::string                     boundary
-        )
-            : ssl_stream(&ssl_stream)
-            , flat_buffer(flat_buffer)
-            , boundary(std::move(boundary)) {
-            if constexpr (isRequest) {
-                req_parser = &parser;
-            } else {
-                res_parser = &parser;
-            }
-        }
+        return params["boundary"];
+    }
 
-        explicit Parser(Context &c)
-            : stream(c.stream.get())
-            , flat_buffer(c.buffer)
-            , req_parser(&c.parser_buffer())
-            , boundary(get_boundary(c.req())) {}
+    /// calculate total size of multiparts
+    size_t size_of(std::string_view boundary, const std::vector<Part> &parts) noexcept {
+        size_t ret = 2 + boundary.size() + 2 + 2;
+        for (size_t i = parts.size(); i > 0; --i)
+            ret += parts[i - 1].size(boundary);
+        return ret;
+    }
+} // namespace brb::multipart
 
-        // parsed part or error if not empty
-        awaitable<Part> get();
+namespace brb::multipart {
+    enum class MultipartState {
+        InitialBoundary = 0,
+        BoundarySuffix,
+        Headers,
+        Body,
+        Done,
+    };
 
-        bool is_done() const;
-
-    private:
-        tcp_stream                    *stream     = nullptr;
-        asio::ssl::stream<tcp_stream> *ssl_stream = nullptr;
-        flat_buffer                   &flat_buffer;
-        request_parser<buffer_body>   *req_parser = nullptr;
-        response_parser<buffer_body>  *res_parser = nullptr;
-
-        std::string buffer;
-        int         state = 0;
-        std::string boundary;
-        Part        part;
+    struct Feeder {
+        std::string    buffer;
+        std::string    boundary;
+        Part           part;
+        MultipartState state{};
 
         std::string feed(std::string_view input);
     };
+} // namespace brb::multipart
 
+export namespace brb::multipart {
+    /// multipart asynchronous reader
+    template <bool isSSL, bool isRequest>
+    class Reader : private Feeder {
+    public:
+        Reader(
+            std::conditional_t<isSSL, ssl_stream, tcp_stream> &stream,
+            flat_buffer                                       &flat_buffer,
+            parser<isRequest, buffer_body>                    &parser
+        )
+            : stream(stream)
+            , flat_buffer(flat_buffer)
+            , parser(parser) {
+            boundary = get_boundary(parser);
+            if (boundary.empty())
+                throw std::invalid_argument("no multipart boundary found");
+        }
+
+        explicit Reader(Context &c)
+            requires(isRequest)
+            : Reader(*c.stream, c.buffer, c.parser_buffer()) {}
+
+        awaitable<Part> read();
+
+        bool done() const {
+            return state == MultipartState::Done;
+        }
+
+    private:
+        std::conditional_t<isSSL, ssl_stream, tcp_stream> &stream;
+        flat_buffer                                       &flat_buffer;
+        parser<isRequest, buffer_body>                    &parser;
+    };
+
+    template <bool isRequest>
+    Reader(tcp_stream &, flat_buffer &, parser<isRequest, buffer_body> &) -> Reader<false, isRequest>;
+
+    template <bool isRequest>
+    Reader(ssl_stream &, flat_buffer &, parser<isRequest, buffer_body> &) -> Reader<true, isRequest>;
+
+    Reader(Context &) -> Reader<false, true>;
+
+    /// multipart asynchronous writer
+    template <bool isSSL, bool isRequest>
     class Writer {
     public:
-        template <bool isRequest>
         Writer(
-            std::string                               boundary,
-            tcp_stream                               &stream,
-            http::message<isRequest, buffer_body>    &message,
-            http::serializer<isRequest, buffer_body> &serializer
+            std::string                                        boundary,
+            std::conditional_t<isSSL, ssl_stream, tcp_stream> &stream,
+            message<isRequest, buffer_body>                   &message,
+            serializer<isRequest, buffer_body>                &serializer
         )
             : boundary(std::move(boundary))
-            , stream(&stream) {
-            if constexpr (isRequest) {
-                req_message    = &message;
-                req_serializer = &serializer;
-            } else {
-                res_message    = &message;
-                res_serializer = &serializer;
-            }
-        }
-
-        template <bool isRequest>
-        Writer(
-            std::string                               boundary,
-            asio::ssl::stream<tcp_stream>            &ssl_stream,
-            http::message<isRequest, buffer_body>    &message,
-            http::serializer<isRequest, buffer_body> &serializer
-        )
-            : boundary(std::move(boundary))
-            , ssl_stream(&ssl_stream) {
-            if constexpr (isRequest) {
-                req_message    = &message;
-                req_serializer = &serializer;
-            } else {
-                res_message    = &message;
-                res_serializer = &serializer;
-            }
-        }
+            , stream(stream)
+            , message(message)
+            , serializer(serializer) {}
 
         Writer(std::string boundary, Context &c)
+            requires(!isRequest)
             : boundary(std::move(boundary))
-            , stream(c.stream.get()) {
-            auto [res, ser] = c.response_buffer();
-            res_message     = &res;
-            res_serializer  = &ser;
-        }
+            , stream(*c.stream)
+            , message(c.response_buffer().first)
+            , serializer(c.response_buffer().second) {}
 
         awaitable<void> write(const Part &, bool more) const;
 
         std::string boundary;
 
     private:
-        tcp_stream                           *stream         = nullptr;
-        asio::ssl::stream<tcp_stream>        *ssl_stream     = nullptr;
-        http::message<false, buffer_body>    *res_message    = nullptr;
-        http::message<true, buffer_body>     *req_message    = nullptr;
-        http::serializer<false, buffer_body> *res_serializer = nullptr;
-        http::serializer<true, buffer_body>  *req_serializer = nullptr;
+        std::conditional_t<isSSL, ssl_stream, tcp_stream> &stream;
+        message<isRequest, buffer_body>                   &message;
+        serializer<isRequest, buffer_body>                &serializer;
     };
+
+    template <bool isRequest>
+    Writer(
+        std::string                         boundary,
+        tcp_stream                         &stream,
+        message<isRequest, buffer_body>    &message,
+        serializer<isRequest, buffer_body> &serializer
+    ) -> Writer<false, isRequest>;
+
+    template <bool isRequest>
+    Writer(
+        std::string                         boundary,
+        ssl_stream                         &stream,
+        message<isRequest, buffer_body>    &message,
+        serializer<isRequest, buffer_body> &serializer
+    ) -> Writer<true, isRequest>;
+
+    Writer(std::string, Context &) -> Writer<false, false>;
 } // namespace brb::multipart
 
 
-auto brb::multipart::Writer::write(const Part &part, bool more) const -> awaitable<void> {
+template <bool isSSL, bool isRequest>
+auto brb::multipart::Reader<isSSL, isRequest>::read() -> awaitable<Part> {
+    char buffer[8192];
+
+    for (;;) {
+        if (done()) {
+            throw std::runtime_error("No more multipart parts");
+        }
+
+        auto &body = parser.get().body();
+        body.data  = buffer;
+        body.size  = sizeof(buffer);
+
+        boost::system::error_code ec;
+
+        size_t len = co_await async_read_some(stream, flat_buffer, parser, asio::redirect_error(ec));
+
+        if (ec && ec != http::error::need_buffer)
+            throw boost::system::system_error(ec);
+
+        /// bytes placed into the body buffer by this read; the async_read_some
+        /// return value counts wire bytes (e.g. chunk framing), not body bytes
+        const std::string_view input(buffer, len);
+
+        auto result = feed(input);
+        if (result.empty())
+            continue;
+
+        if (result == "ok") {
+            co_return std::move(part);
+        } else {
+            throw std::runtime_error(result);
+        }
+    }
+}
+
+template <bool isSSL, bool isRequest>
+auto brb::multipart::Writer<isSSL, isRequest>::write(const Part &part, bool more) const -> awaitable<void> {
     auto w = [&](std::string_view sv, bool more = true) -> awaitable<void> {
-        auto &body = req_message ? req_message->body() : res_message->body();
+        auto &body = message.body();
         body.data  = const_cast<char *>(sv.data());
         body.size  = sv.size();
         body.more  = more;
 
         beast::error_code ec;
-        if (req_serializer) {
-            if (stream)
-                co_await http::async_write(*stream, *req_serializer, asio::redirect_error(ec));
-            else
-                co_await http::async_write(*ssl_stream, *req_serializer, asio::redirect_error(ec));
-        } else {
-            if (stream)
-                co_await http::async_write(*stream, *res_serializer, asio::redirect_error(ec));
-            else
-                co_await http::async_write(*ssl_stream, *res_serializer, asio::redirect_error(ec));
-        }
-
+        co_await async_write(stream, serializer, asio::redirect_error(ec));
         if (ec && ec != error::need_buffer)
             throw boost::system::system_error(ec);
     };

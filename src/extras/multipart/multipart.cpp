@@ -1,145 +1,71 @@
 module;
 
 #include <boost/asio.hpp>
-#include <boost/asio/ssl.hpp>
 #include <boost/beast.hpp>
 #include <filesystem>
 
 module brb.multipart;
 
 
-namespace {
-    enum MultipartState {
-        InitialBoundary = 0,
-        BoundarySuffix,
-        Headers,
-        Body,
-        Done,
-    };
+struct BodyAppend {
+    const char *data;
+    size_t      len;
 
-    struct BodyAppend {
-        const char *data;
-        size_t      len;
-
-        void operator()(std::string &body) {
-            body.append(data, len);
-        }
-
-        void operator()(brb::file &body) {
-            boost::beast::error_code ec;
-            body.write(data, len, ec);
-
-            if (ec)
-                throw boost::beast::system_error(ec);
-        }
-    };
-
-    struct BodyRead {
-        std::string &out;
-
-        void operator()(const std::string &body) {
-            out += body;
-        }
-
-        void operator()(const brb::file &body) {
-            boost::beast::error_code ec;
-
-            std::string temp;
-            temp.resize(body.size(ec));
-
-            if (ec)
-                throw boost::beast::system_error(ec);
-
-            body.read(temp.data(), temp.size(), ec);
-
-            if (ec)
-                throw boost::beast::system_error(ec);
-
-            out += temp;
-        }
-    };
-
-    struct BodyLen {
-        size_t operator()(const std::string &body) {
-            return body.size();
-        }
-
-        size_t operator()(const brb::file &body) {
-            boost::beast::error_code ec;
-
-            auto ret = body.size(ec);
-            if (ec)
-                throw boost::beast::system_error(ec);
-
-            return ret;
-        }
-    };
-} // namespace
-
-size_t brb::multipart::Part::size(std::string_view boundary, bool more) const {
-    size_t ret = 2 + boundary.size() + 2; // -- + boundary + crlf
-
-    for (auto const &field : headers)
-        ret += field.name_string().size() + 2 + field.value().size() + 2; // name + colon + value + crlf
-
-    ret += 2 + std::visit(BodyLen{}, body) + 2; // crlf + body + crlf
-
-    if (!more)
-        ret = 2 + boundary.size() + 2 + 2; // -- + boundary + -- + crlf
-
-    return ret;
-}
-
-bool brb::multipart::Parser::is_done() const {
-    return state == MultipartState::Done;
-}
-
-auto brb::multipart::Parser::get() -> awaitable<Part> {
-    char buffer[8192];
-
-    for (;;) {
-        if (is_done()) {
-            throw std::runtime_error("No more multipart parts");
-        }
-
-        auto &body = req_parser ? req_parser->get().body() : res_parser->get().body();
-        body.data  = buffer;
-        body.size  = sizeof(buffer);
-
-        boost::system::error_code ec;
-        size_t                    len;
-        if (req_parser) {
-            if (stream)
-                len = co_await async_read_some(*stream, flat_buffer, *req_parser, boost::asio::redirect_error(ec));
-            else
-                len = co_await async_read_some(*ssl_stream, flat_buffer, *req_parser, boost::asio::redirect_error(ec));
-        } else {
-            if (stream)
-                len = co_await async_read_some(*stream, flat_buffer, *res_parser, boost::asio::redirect_error(ec));
-            else
-                len = co_await async_read_some(*ssl_stream, flat_buffer, *res_parser, boost::asio::redirect_error(ec));
-        }
-
-        if (ec && ec != http::error::need_buffer)
-            throw boost::system::system_error(ec);
-
-        /// bytes placed into the body buffer by this read; the async_read_some
-        /// return value counts wire bytes (e.g. chunk framing), not body bytes
-        const std::string_view input(buffer, len);
-
-        auto result = feed(input);
-        if (result.empty())
-            continue;
-
-        if (result == "ok") {
-            co_return std::move(part);
-        } else {
-            throw std::runtime_error(result);
-        }
+    void operator()(std::string &body) {
+        body.append(data, len);
     }
-}
 
-std::string brb::multipart::Parser::feed(std::string_view input) {
+    void operator()(brb::file &body) {
+        boost::beast::error_code ec;
+        body.write(data, len, ec);
+
+        if (ec)
+            throw boost::beast::system_error(ec);
+    }
+};
+
+struct BodyRead {
+    std::string &out;
+
+    void operator()(const std::string &body) {
+        out += body;
+    }
+
+    void operator()(const brb::file &body) {
+        boost::beast::error_code ec;
+
+        std::string temp;
+        temp.resize(body.size(ec));
+
+        if (ec)
+            throw boost::beast::system_error(ec);
+
+        body.read(temp.data(), temp.size(), ec);
+
+        if (ec)
+            throw boost::beast::system_error(ec);
+
+        out += temp;
+    }
+};
+
+struct BodyLen {
+    size_t operator()(const std::string &body) {
+        return body.size();
+    }
+
+    size_t operator()(const brb::file &body) {
+        boost::beast::error_code ec;
+
+        auto ret = body.size(ec);
+        if (ec)
+            throw boost::beast::system_error(ec);
+
+        return ret;
+    }
+};
+
+std::string brb::multipart::Feeder::feed(std::string_view input) {
     // Epilogue after the closing boundary is ignored.
     if (state == MultipartState::Done) {
         buffer.clear();
@@ -401,6 +327,20 @@ std::string brb::multipart::Parser::feed(std::string_view input) {
     }
 }
 
+size_t brb::multipart::Part::size(std::string_view boundary, bool more) const {
+    size_t ret = 2 + boundary.size() + 2; // -- + boundary + crlf
+
+    for (auto const &field : headers)
+        ret += field.name_string().size() + 2 + field.value().size() + 2; // name + colon + value + crlf
+
+    ret += 2 + std::visit(BodyLen{}, body) + 2; // crlf + body + crlf
+
+    if (!more)
+        ret = 2 + boundary.size() + 2 + 2; // -- + boundary + -- + crlf
+
+    return ret;
+}
+
 std::string brb::multipart::Part::dump(std::string_view boundary, bool more) const {
     std::string out;
     out.reserve(size(boundary, more));
@@ -434,27 +374,6 @@ std::string brb::multipart::Part::dump(std::string_view boundary, bool more) con
     }
 
     return out;
-}
-
-std::string brb::multipart::get_boundary(const fields &headers) {
-    auto [value, params, _] = brb::parse_options_header(headers[field::content_type]);
-
-    if (!value.starts_with("multipart/"))
-        return {};
-
-    return params["boundary"];
-}
-
-size_t brb::multipart::size_of(const std::vector<Part> &parts, std::string_view boundary) {
-    size_t ret  = 0;
-    bool   more = false;
-
-    for (size_t i = parts.size(); i > 0; ++i) {
-        ret += parts[i - 1].size(boundary, more);
-        more = true;
-    }
-
-    return ret;
 }
 
 brb::multipart::value::operator Part() const {

@@ -1,4 +1,5 @@
 #:schema https://raw.githubusercontent.com/aufam/carton/main/carton-schema.json
+#:tombi toml-version = "v1.1.0"
 
 [package]
 edition = 20
