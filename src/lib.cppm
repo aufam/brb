@@ -8,9 +8,15 @@ module;
 export module brb;
 
 export namespace brb {
-    struct Engine;
-    struct Router;
+    /// owns the request and response, executes handler chains
     struct Context;
+
+    /// manages middleware, HTTP verb routes, and wildcard path segments
+    struct Router;
+
+    /// extends Router with listener and connection management
+    struct Engine;
+
     struct Cookie;
 
     using Handler = std::function<boost::asio::awaitable<void>(Context &)>;
@@ -106,7 +112,10 @@ export namespace brb {
     };
     ParsedOptionsHeader parse_options_header(std::string_view sv, bool no_value = false) noexcept;
 
+    /// deduce mime type of an extension or `application/octet-stream`
     std::string_view mime_type(std::string_view extension);
+
+    /// deduce file extension of a mime type or `bin`
     std::string_view file_extension(std::string_view mime_type);
 } // namespace brb
 
@@ -134,12 +143,18 @@ struct brb::Cookie {
 
 struct brb::Context {
     friend Engine;
+    friend Router;
 
-    std::shared_ptr<tcp_stream> stream;
+    std::shared_ptr<tcp_stream> stream;       ///< shared tcp stream instance
     flat_buffer                 buffer;       ///< request buffer
     URL                         url;          ///< parsed url from request header
     std::string                 url_path;     ///< string view to decoded url path
     std::string_view            matched_path; ///< currently matched path that being processed by a handler
+
+
+    /*
+     * local variable setter and getter
+     */
 
     /// set local variable for this context
     template <typename T>
@@ -159,6 +174,11 @@ struct brb::Context {
     template <typename T>
     T get_or(std::string_view key, T default_value) const;
 
+
+    /*
+     * keep alive getter and setter
+     */
+
     /// returns true if the response semantic indicates keep-alive
     bool keep_alive() const {
         return std::visit([](auto &res) { return res.keep_alive(); }, r);
@@ -169,11 +189,21 @@ struct brb::Context {
         std::visit([v](auto &res) { return res.keep_alive(v); }, r);
     }
 
+
+    /*
+     * request and response headers
+     */
+
     /// get parsed request header
     const request_header &req() const;
 
     /// get current response header
     response_header &res();
+
+
+    /*
+     * next and abort
+     */
 
     /// invoke next handler
     awaitable<void> next();
@@ -182,6 +212,11 @@ struct brb::Context {
     void abort() {
         aborted = true;
     }
+
+
+    /*
+     * response variants
+     */
 
     /// Get the response as an empty-body response.
     ///
@@ -216,6 +251,11 @@ struct brb::Context {
     /// The serializer is created on first use.
     std::pair<response<buffer_body> &, response_serializer<buffer_body> &> response_buffer();
 
+
+    /*
+     * request parser variants
+     */
+
     /// get request parser as empty-body request
     request_parser<empty_body> &parser_empty();
 
@@ -249,6 +289,11 @@ struct brb::Context {
     /// get request parser as buffer-body request
     request_parser<buffer_body> &parser_buffer();
 
+
+    /*
+     * header operations
+     */
+
     bool accepts(std::string_view media_type) const;
     bool accepts_encoding(std::string_view encoding) const;
     bool is_encoded(std::string_view encoding) const;
@@ -271,48 +316,20 @@ struct brb::Context {
         res().set(field::set_cookie, cookie.dump());
     }
 
-    awaitable<void> render_string(status status, std::string body, std::string_view content_type) {
-        auto &res = response_string();
-        res.result(status);
-        res.set(brb::field::content_type, content_type);
-        res.body() = std::move(body);
-        co_await write_response();
-    }
 
-    awaitable<void> render_file(status status, std::filesystem::path path, std::string_view content_type) {
-        auto &res = response_file(path.string());
-        res.result(status);
-        res.set(brb::field::content_type, content_type.empty() ? mime_type(path.extension().string()) : content_type);
-        co_await write_response();
-    }
-
-    awaitable<void> redirect(std::string_view location, status status = status::see_other) {
-        res().set(brb::field::location, location);
-        res().result(status);
-        co_await write_response();
-    }
-
-    awaitable<void>
-    JSON(std::string body, status status = status::ok, std::string_view content_type = "application/json; charset=utf-8") {
-        co_await render_string(status, std::move(body), content_type);
-    }
-
-    awaitable<void>
-    HTML(std::string body, status status = status::ok, std::string_view content_type = "text/html; charset=utf-8") {
-        co_await render_string(status, std::move(body), content_type);
-    }
-
-    // awaitable<SSE> parse_sse();
-    // awaitable<Part> parse_multipart();
+    /*
+     * stream setups
+     */
 
     /// @brief Configures the response for Server-Sent Events (SSE).
     ///
     /// Sets the content type to `text/event-stream` and enables HTTP chunked
     /// transfer encoding for streaming events.
-    std::pair<response<buffer_body> &, response_serializer<buffer_body> &> set_event_stream() {
+    std::pair<response<buffer_body> &, response_serializer<buffer_body> &>
+    set_event_stream(std::string_view content_type = "text/event-stream", bool chunked_transfer_encoding = true) {
         auto [res, ser] = response_buffer();
-        res.set(field::content_type, "text/event-stream");
-        res.chunked(true);
+        res.set(field::content_type, content_type);
+        res.chunked(chunked_transfer_encoding);
         return {res, ser};
     }
 
@@ -322,13 +339,19 @@ struct brb::Context {
     /// and enables HTTP chunked transfer encoding for streaming parts.
     ///
     /// @param boundary The boundary used to separate multipart body parts.
-    std::pair<response<buffer_body> &, response_serializer<buffer_body> &>
-    set_multipart_stream(std::string_view boundary, const std::string &multipart_mime = "mixed") {
+    std::pair<response<buffer_body> &, response_serializer<buffer_body> &> set_multipart_stream(
+        std::string_view boundary, const std::string &multipart_mime = "mixed", bool chunked_transfer_encoding = true
+    ) {
         auto [res, ser] = response_buffer();
         res.set(field::content_type, "multipart/" + multipart_mime + "; boundary=" + std::string(boundary));
-        res.chunked(true);
+        res.chunked(chunked_transfer_encoding);
         return {res, ser};
     }
+
+
+    /*
+     * writers
+     */
 
     /// @brief Writes a chunk of the response body using a streaming serializer.
     ///
@@ -353,14 +376,57 @@ struct brb::Context {
     /// @throws boost::system::system_error if the asynchronous write fails.
     awaitable<void> write_response();
 
-    size_t match(const Router &r);
+
+    /*
+     * renderers
+     */
+
+    awaitable<void> render_string(status status, std::string body, std::string_view content_type) {
+        auto &res = response_string();
+        res.result(status);
+        res.set(brb::field::content_type, content_type);
+        res.body() = std::move(body);
+        co_await write_response();
+    }
+
+    awaitable<void> render_file(status status, std::filesystem::path path, std::string_view content_type) {
+        auto &res = response_file(path.string());
+        res.result(status);
+        res.set(brb::field::content_type, content_type.empty() ? mime_type(path.extension().string()) : content_type);
+        co_await write_response();
+    }
+
+    awaitable<void> redirect(std::string_view location, status status = status::see_other) {
+        res().set(brb::field::location, location);
+        res().result(status);
+        co_await write_response();
+    }
+
+    awaitable<void>
+    HTML(std::string body, status status = status::ok, std::string_view content_type = "text/html; charset=utf-8") {
+        co_await render_string(status, std::move(body), content_type);
+    }
+
+    awaitable<void>
+    JSON(std::string body, status status = status::ok, std::string_view content_type = "application/json; charset=utf-8") {
+        co_await render_string(status, std::move(body), content_type);
+    }
+
+    awaitable<void>
+    protobuf(std::string body, status status = status::ok, std::string_view content_type = "application/protobuf") {
+        co_await render_string(status, std::move(body), content_type);
+    }
+
+    awaitable<void> msgpack(std::string body, status status = status::ok, std::string_view content_type = "application/msgpack") {
+        co_await render_string(status, std::move(body), content_type);
+    }
 
 private:
     using empty_parser_t  = request_parser<empty_body>;
     using string_parser_t = std::unique_ptr<request_parser<string_body>>;
     using file_parser_t   = std::unique_ptr<request_parser<file_body>>;
     using buffer_parser_t = std::unique_ptr<request_parser<buffer_body>>;
-    using serializer_t    = std::unique_ptr<http::response_serializer<buffer_body>>;
+    using serializer_t    = std::unique_ptr<response_serializer<buffer_body>>;
 
     std::variant<empty_parser_t, string_parser_t, file_parser_t, buffer_parser_t>                         parser;
     std::variant<response<empty_body>, response<string_body>, response<file_body>, response<buffer_body>> r;
@@ -370,15 +436,6 @@ private:
     std::vector<std::pair<std::string_view, Handler>> handlers;
     size_t                                            idx     = 0;
     bool                                              aborted = false;
-
-    // SSE         sse;
-    // Part        part;
-    // std::string stream_buffer;
-    //
-    // union {
-    //     int  part_state = 0;
-    //     bool sse_has_data;
-    // };
 };
 
 template <typename T>
@@ -430,43 +487,85 @@ T brb::Context::get_or(std::string_view key, T default_value) const {
 
 
 struct brb::Router {
-    std::vector<Handler>                           middleware;
-    std::unordered_map<std::string_view, Router>   children;
-    std::unique_ptr<Router>                        wildcard;
-    std::string                                    parameter_name;
-    std::unordered_map<verb, std::vector<Handler>> routes;
+    std::vector<Handler>                           middleware; ///< executed before route handlers
+    std::unordered_map<std::string_view, Router>   children;   ///< child routers indexed by literal path segments
+    std::unordered_map<verb, std::vector<Handler>> routes;     ///< route handlers
 
-    template <typename... Fn>
-        requires(std::convertible_to<Fn, std::function<awaitable<void>(Context &)>> && ...)
-    void use(Fn... handlers) {
+    struct Wildcard {
+        std::string             name;   ///< parameter name
+        std::unique_ptr<Router> router; ///< child router for the wildcard segment
+    } wildcard;                         ///< child router matching a named path parameter
+
+    /// append middleware handlers to current router
+    void use(std::convertible_to<brb::Handler> auto... handlers) {
         (middleware.push_back(std::move(handlers)), ...);
     }
 
-    template <typename... Fn>
-        requires(std::convertible_to<Fn, std::function<awaitable<void>(Context &)>> && ...)
-    void route(verb method, std::string_view pattern, Fn... handlers) {
+    /// get or create a child router
+    Router &group(std::string_view pattern);
+
+    /// register route handlers given method and pattern
+    void route(verb method, std::string_view pattern, std::convertible_to<brb::Handler> auto... handlers) {
         group(pattern).routes[method] = {std::move(handlers)...};
     }
 
-    Router &group(std::string_view pattern);
+    /// handle one stream session, returns true if keep alive
+    /// @param stream shared tcp stream instance
+    /// @param body_limit maximum request body size in bytes; nullopt leaves default; negative values disable the limit
+    /// @param not_found not found fallback or do nothing
+    /// @throw boost::system::system_error
+    auto handle(std::shared_ptr<tcp_stream> stream, std::optional<int64_t> body_limit = {}, Handler not_found = {}) const
+        -> awaitable<bool>;
+
+    /// match c.req() and assign to c.handlers
+    void match(Context &c, Handler not_found = {}) const;
+
+    void GET(std::string_view pattern, std::convertible_to<brb::Handler> auto... handlers) {
+        return route(verb::get, pattern, std::move(handlers)...);
+    }
+
+    void POST(std::string_view pattern, std::convertible_to<brb::Handler> auto... handlers) {
+        return route(verb::post, pattern, std::move(handlers)...);
+    }
+
+    void PUT(std::string_view pattern, std::convertible_to<brb::Handler> auto... handlers) {
+        return route(verb::put, pattern, std::move(handlers)...);
+    }
+
+    void DELETE(std::string_view pattern, std::convertible_to<brb::Handler> auto... handlers) {
+        return route(verb::delete_, pattern, std::move(handlers)...);
+    }
+
+    void PATCH(std::string_view pattern, std::convertible_to<brb::Handler> auto... handlers) {
+        return route(verb::patch, pattern, std::move(handlers)...);
+    }
+
+    void OPTIONS(std::string_view pattern, std::convertible_to<brb::Handler> auto... handlers) {
+        return route(verb::options, pattern, std::move(handlers)...);
+    }
+
+    void HEAD(std::string_view pattern, std::convertible_to<brb::Handler> auto... handlers) {
+        return route(verb::head, pattern, std::move(handlers)...);
+    }
 };
 
 struct brb::Engine : Router {
     explicit Engine(asio::io_context &io)
         : acceptor(io) {}
 
-    /// handle one stream session, returns true if keep alive
-    /// @throw boost::system::system_error
-    auto handle(std::shared_ptr<tcp_stream> stream, boost::optional<uint64_t> body_limit = {}) const -> awaitable<bool>;
+    explicit Engine(asio::ip::tcp::acceptor acceptor)
+        : acceptor(std::move(acceptor)) {}
+
+    struct run_opts {
+        std::string            host                 = {}; // leave empty if you already setup the acceptor
+        asio::ip::port_type    port                 = 80;
+        int                    backlog              = asio::socket_base::max_listen_connections;
+        std::vector<int>       cancellation_signals = {};
+        std::optional<int64_t> body_limit           = {};
+        Handler                not_found            = Engine::not_found;
+    };
 
     /// run the engine
-    /// @throw runtime_error when failed to configure the listener
-    struct run_opts {
-        std::string         host;
-        asio::ip::port_type port;
-        int                 backlog              = asio::socket_base::max_listen_connections;
-        std::vector<int>    cancellation_signals = {};
-    };
     auto run(const run_opts &) -> awaitable<void>;
 
     /// close acceptor and all streams
@@ -483,18 +582,17 @@ struct brb::Engine : Router {
     void remove(std::shared_ptr<ws_stream>);
 
 protected:
-    auto async_work(std::shared_ptr<tcp_stream> stream) -> awaitable<void>;
+    auto async_work(std::shared_ptr<tcp_stream> stream, const run_opts &opts) -> awaitable<void>;
     auto async_cancel(const std::vector<int> &cancellation_signals) -> awaitable<void>;
 
-    virtual auto not_found(Context &) const -> awaitable<void>;
+    static auto not_found(Context &) -> awaitable<void>;
 
     asio::ip::tcp::acceptor                          acceptor;
     mutable std::mutex                               mtx;
     mutable std::vector<std::shared_ptr<tcp_stream>> streams;
     mutable std::vector<std::shared_ptr<ws_stream>>  ws_streams;
 
-    bool is_running{false};
-    bool stoppped{false};
+    bool stopped{false};
 };
 
 export namespace brb::middlewares {
@@ -512,6 +610,13 @@ export namespace brb::middlewares {
         awaitable<void> operator()(Context &) const;
     };
 
+    struct require_methods {
+        std::vector<verb> methods;
+        Handler           on_not_allowed = nullptr; ///< 405 if null
+
+        awaitable<void> operator()(Context &) const;
+    };
+
     struct require_content_type {
         std::vector<std::string> content_types;
         Handler                  on_unsupported = nullptr; ///< 415 if null
@@ -520,12 +625,21 @@ export namespace brb::middlewares {
     };
 
     struct logger {
-        virtual void log(Context &, std::string_view msg) const;
+        std::ostream &stream = std::cout;
+
+        void log(Context &c, const auto &...messages) const {
+            const auto ep = c.stream->socket().remote_endpoint();
+            stream << "[" << ep.address().to_string() << ":" << ep.port() << "]";
+            ((stream << ' ' << messages), ...);
+            stream << std::endl;
+        }
 
         awaitable<void> operator()(Context &) const;
     };
 
     struct recover {
+        std::ostream &stream = std::cerr;
+
         awaitable<void> operator()(Context &) const;
     };
 

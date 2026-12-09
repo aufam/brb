@@ -13,8 +13,23 @@ export namespace brb::multipart {
         fields                          headers;
         std::variant<std::string, file> body;
 
-        size_t      size(std::string_view boundary, bool more = true) const;
-        std::string dump(std::string_view boundary, bool more = true) const;
+        /// move body and convert to string
+        std::string body_string();
+
+        /// move body and convert to file
+        file body_file(const std::string &file_path);
+
+        /// parse content disposition into tuple of disposition type, name, and filename
+        std::tuple<std::string_view, std::string, std::string> disposition() const {
+            auto [value, params, _] = parse_options_header(headers[field::content_disposition]);
+            return {value, params["name"], params["filename"]};
+        }
+
+        /// calculate the serialized size of the part, including the specified boundary
+        size_t size(std::string_view boundary) const;
+
+        /// serialize to string
+        std::string dump(std::string_view boundary) const;
     };
 
     /// a convenient way to construct a regular name-value part
@@ -53,41 +68,84 @@ export namespace brb::multipart {
         operator Part() const;
     };
 
+    /// a convenient way to construct a regular name-value part
+    /// @example
+    /// @code
+    /// brb::multipart::Part part = brb::multipart::value{
+    ///     .type="form-data",
+    ///     .name="foo",
+    ///     .value="bar",
+    /// };
+    /// @endcode
+    struct form_value {
+        std::string_view name;                                       // optional name
+        std::string      value;                                      // multipart field body
+        std::string_view content_type = "text/plain; charset=utf-8"; // multipart field content type
+
+        operator Part() const;
+    };
+
+    /// a convenient way to construct a file part
+    /// @example
+    /// @code
+    /// brb::multipart::Part part = brb::multipart::file{
+    ///     .type="attachment",
+    ///     .path="path/to/file",
+    /// };
+    /// @endcode
+    struct form_file {
+        std::filesystem::path path;              // path to file
+        std::string_view      name         = ""; // optional name
+        std::string_view      filename     = ""; // empty means auto
+        std::string_view      content_type = ""; // empty means auto
+
+        operator Part() const;
+    };
+
     /// get multipart boundary from headers, empty if not found
     std::string get_boundary(const fields &headers) noexcept {
         auto [value, params, _] = brb::parse_options_header(headers[field::content_type]);
-
-        if (!value.starts_with("multipart/"))
-            return {};
-
-        return params["boundary"];
+        return value.starts_with("multipart/") ? params["boundary"] : "";
     }
 
     /// calculate total size of multiparts
-    size_t size_of(std::string_view boundary, const std::vector<Part> &parts) noexcept {
+    size_t size(std::string_view boundary, const std::vector<Part> &parts) noexcept {
         size_t ret = 2 + boundary.size() + 2 + 2;
-        for (size_t i = parts.size(); i > 0; --i)
-            ret += parts[i - 1].size(boundary);
+        for (auto &part : parts)
+            ret += part.size(boundary);
+        return ret;
+    }
+
+    /// serialize multiparts to string
+    std::string dump(std::string_view boundary, const std::vector<Part> &parts) noexcept {
+        std::string ret;
+        ret.reserve(size(boundary, parts));
+
+        for (auto &part : parts)
+            ret += part.dump(boundary);
+
+        ret += "--";
+        ret += boundary;
+        ret += "--\r\n";
         return ret;
     }
 } // namespace brb::multipart
 
 namespace brb::multipart {
-    enum class MultipartState {
-        InitialBoundary = 0,
-        BoundarySuffix,
-        Headers,
-        Body,
-        Done,
-    };
-
     struct Feeder {
-        std::string    buffer;
-        std::string    boundary;
-        Part           part;
-        MultipartState state{};
+        enum class State { boundary, suffix, headers, body, ready, done };
 
-        std::string feed(std::string_view input);
+        std::string buffer;
+        std::string boundary;
+        Part        part{};
+        State       state{};
+
+        std::string              root_dir;
+        std::vector<std::string> created_files;
+
+        void feed(std::string_view input);
+        Part consume();
+        void remove_created_files();
     };
 } // namespace brb::multipart
 
@@ -104,7 +162,7 @@ export namespace brb::multipart {
             : stream(stream)
             , flat_buffer(flat_buffer)
             , parser(parser) {
-            boundary = get_boundary(parser);
+            boundary = get_boundary(parser.get());
             if (boundary.empty())
                 throw std::invalid_argument("no multipart boundary found");
         }
@@ -113,11 +171,11 @@ export namespace brb::multipart {
             requires(isRequest)
             : Reader(*c.stream, c.buffer, c.parser_buffer()) {}
 
-        awaitable<Part> read();
-
-        bool done() const {
-            return state == MultipartState::Done;
+        virtual ~Reader() {
+            remove_created_files();
         }
+
+        awaitable<std::optional<Part>> next();
 
     private:
         std::conditional_t<isSSL, ssl_stream, tcp_stream> &stream;
@@ -155,7 +213,20 @@ export namespace brb::multipart {
             , message(c.response_buffer().first)
             , serializer(c.response_buffer().second) {}
 
-        awaitable<void> write(const Part &, bool more) const;
+        /// write a single part
+        awaitable<void> write(const Part &, bool more = true) const;
+
+        /// write the closing boundary
+        awaitable<void> finish() const {
+            const std::string_view crlf = "\r\n", ddash = "--";
+
+            std::string foot;
+            foot.append(ddash);
+            foot.append(boundary);
+            foot.append(ddash);
+            foot.append(crlf);
+            co_await write_chunk(foot, false);
+        }
 
         std::string boundary;
 
@@ -163,6 +234,8 @@ export namespace brb::multipart {
         std::conditional_t<isSSL, ssl_stream, tcp_stream> &stream;
         message<isRequest, buffer_body>                   &message;
         serializer<isRequest, buffer_body>                &serializer;
+
+        awaitable<void> write_chunk(std::string_view chunk, bool more) const;
     };
 
     template <bool isRequest>
@@ -186,13 +259,15 @@ export namespace brb::multipart {
 
 
 template <bool isSSL, bool isRequest>
-auto brb::multipart::Reader<isSSL, isRequest>::read() -> awaitable<Part> {
+auto brb::multipart::Reader<isSSL, isRequest>::next() -> awaitable<std::optional<Part>> {
     char buffer[8192];
 
     for (;;) {
-        if (done()) {
-            throw std::runtime_error("No more multipart parts");
-        }
+        if (state == State::ready)
+            co_return consume();
+
+        if (state == State::done)
+            co_return std::nullopt;
 
         auto &body = parser.get().body();
         body.data  = buffer;
@@ -200,41 +275,18 @@ auto brb::multipart::Reader<isSSL, isRequest>::read() -> awaitable<Part> {
 
         boost::system::error_code ec;
 
-        size_t len = co_await async_read_some(stream, flat_buffer, parser, asio::redirect_error(ec));
-
+        co_await async_read_some(stream, flat_buffer, parser, asio::redirect_error(ec));
+        size_t len = sizeof(buffer) - body.size;
         if (ec && ec != http::error::need_buffer)
             throw boost::system::system_error(ec);
 
-        /// bytes placed into the body buffer by this read; the async_read_some
-        /// return value counts wire bytes (e.g. chunk framing), not body bytes
-        const std::string_view input(buffer, len);
-
-        auto result = feed(input);
-        if (result.empty())
-            continue;
-
-        if (result == "ok") {
-            co_return std::move(part);
-        } else {
-            throw std::runtime_error(result);
-        }
+        std::string_view input(buffer, len);
+        feed(input);
     }
 }
 
 template <bool isSSL, bool isRequest>
 auto brb::multipart::Writer<isSSL, isRequest>::write(const Part &part, bool more) const -> awaitable<void> {
-    auto w = [&](std::string_view sv, bool more = true) -> awaitable<void> {
-        auto &body = message.body();
-        body.data  = const_cast<char *>(sv.data());
-        body.size  = sv.size();
-        body.more  = more;
-
-        beast::error_code ec;
-        co_await async_write(stream, serializer, asio::redirect_error(ec));
-        if (ec && ec != error::need_buffer)
-            throw boost::system::system_error(ec);
-    };
-
     const std::string_view crlf = "\r\n", ddash = "--", colon = ": ";
 
     std::string head;
@@ -260,7 +312,7 @@ auto brb::multipart::Writer<isSSL, isRequest>::write(const Part &part, bool more
     }
 
     head.append(crlf);
-    co_await w(head);
+    co_await write_chunk(head, true);
 
     if (auto f = std::get_if<brb::file>(&part.body)) {
         auto &file = *f;
@@ -271,7 +323,7 @@ auto brb::multipart::Writer<isSSL, isRequest>::write(const Part &part, bool more
         for (;;) {
             auto n = file.read(buf.data(), buf.size(), ec);
             if (n != 0)
-                co_await w({buf.data(), n});
+                co_await write_chunk({buf.data(), n}, true);
 
             if (ec)
                 throw beast::system_error(ec);
@@ -280,7 +332,7 @@ auto brb::multipart::Writer<isSSL, isRequest>::write(const Part &part, bool more
                 break;
         }
     } else {
-        co_await w(std::get<std::string>(part.body));
+        co_await write_chunk(std::get<std::string>(part.body), true);
     }
 
     std::string foot = std::string(crlf);
@@ -290,6 +342,18 @@ auto brb::multipart::Writer<isSSL, isRequest>::write(const Part &part, bool more
         foot.append(ddash);
         foot.append(crlf);
     }
+    co_await write_chunk(foot, more);
+}
 
-    co_await w(foot, more);
+template <bool isSSL, bool isRequest>
+auto brb::multipart::Writer<isSSL, isRequest>::write_chunk(std::string_view chunk, bool more) const -> awaitable<void> {
+    auto &body = message.body();
+    body.data  = const_cast<char *>(chunk.data());
+    body.size  = chunk.size();
+    body.more  = more;
+
+    beast::error_code ec;
+    co_await async_write(stream, serializer, asio::redirect_error(ec));
+    if (ec && ec != error::need_buffer)
+        throw boost::system::system_error(ec);
 }

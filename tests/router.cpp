@@ -16,7 +16,7 @@ TEST(router, literal_match) {
 
     brb::Context c;
     c.url_path = "/users";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -37,7 +37,7 @@ TEST(router, no_match) {
 
     brb::Context c;
     c.url_path = "/posts";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -58,7 +58,7 @@ TEST(router, nested_literal) {
 
     brb::Context c;
     c.url_path = "/users/profile";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -79,7 +79,7 @@ TEST(router, literal_prefix_no_match) {
 
     brb::Context c;
     c.url_path = "/users/123";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -103,7 +103,7 @@ TEST(router, parameter) {
 
     brb::Context c;
     c.url_path = "/users/123";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -129,7 +129,7 @@ TEST(router, literal_precedes_parameter) {
 
     brb::Context c;
     c.url_path = "/users/me";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -156,7 +156,7 @@ TEST(router, parameter_fallback) {
 
     brb::Context c;
     c.url_path = "/users/123";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -176,7 +176,7 @@ TEST(router, multiple_parameters) {
 
     brb::Context c;
     c.url_path = "/users/42/posts/100";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -203,7 +203,7 @@ TEST(router, method_match) {
 
     const_cast<brb::request_header &>(c.req()).method(brb::http::verb::post);
 
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -224,7 +224,7 @@ TEST(router, trailing_slash) {
 
     brb::Context c;
     c.url_path = "/users/";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -245,7 +245,7 @@ TEST(router, root) {
 
     brb::Context c;
     c.url_path = "/";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -271,7 +271,7 @@ TEST(router, middleware) {
 
     brb::Context c;
     c.url_path = "/users";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -297,7 +297,7 @@ TEST(router, middleware_no_next) {
 
     brb::Context c;
     c.url_path = "/users";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -323,7 +323,7 @@ TEST(router, middleware_called_on_no_match) {
 
     brb::Context c;
     c.url_path = "/unknown";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -356,7 +356,7 @@ TEST(router, nested_middleware) {
 
     brb::Context c;
     c.url_path = "/users/123";
-    c.match(r);
+    r.match(c);
 
     brb::asio::io_context io;
     brb::asio::co_spawn(io, c.next(), brb::asio::detached);

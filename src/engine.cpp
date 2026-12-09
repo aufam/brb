@@ -7,48 +7,27 @@ module;
 
 module brb;
 
-auto brb::Engine::handle(std::shared_ptr<tcp_stream> stream, boost::optional<uint64_t> body_limit) const -> awaitable<bool> {
-    Context c;
-    c.stream     = stream;
-    auto &parser = c.parser_empty();
-    auto &req    = parser.get().base();
-
-    parser.body_limit(body_limit);
-    co_await http::async_read_header(*stream, c.buffer, parser);
-
-    auto &res = c.response_empty();
-    res.keep_alive(parser.get().keep_alive());
-
-    const auto url = urls::parse_origin_form(req.target());
-    if (!url) {
-        res.result(http::status::bad_request);
-        co_await http::async_write(*stream, res);
-        co_return c.keep_alive();
-    }
-
-    c.url      = *url;
-    c.url_path = url->path();
-
-    c.match(*this);
-    c.handlers.push_back({"", [this](Context &c) -> awaitable<void> { co_await not_found(c); }});
-
-    co_await c.next();
-    co_await c.write_response();
-
-    co_return c.keep_alive();
-}
-
 auto brb::Engine::run(const run_opts &opts) -> awaitable<void> {
+    asio::ip::tcp::endpoint ep;
     try {
-        const auto address  = asio::ip::make_address(opts.host);
-        const auto endpoint = asio::ip::tcp::endpoint(address, opts.port);
+        if (!opts.host.empty()) {
+            const auto address  = asio::ip::make_address(opts.host);
+            const auto endpoint = asio::ip::tcp::endpoint(address, opts.port);
 
-        acceptor.open(endpoint.protocol());
-        acceptor.set_option(asio::ip::tcp::acceptor::reuse_address(true));
-        acceptor.bind(endpoint);
-        acceptor.listen(opts.backlog);
+            acceptor.open(endpoint.protocol());
+            acceptor.set_option(asio::ip::tcp::acceptor::reuse_address(true));
+            acceptor.bind(endpoint);
+            acceptor.listen(opts.backlog);
+        }
+
+        ep = acceptor.local_endpoint();
     } catch (boost::system::system_error &e) {
-        std::cerr << "Failed to run server " << opts.host << ":" << opts.port << ": " << e.code().message() << std::endl;
+        if (ep.address().is_unspecified()) {
+            std::cerr << "Failed to run server " << opts.host << ":" << opts.port << ": " << e.code().message() << std::endl;
+        } else {
+            std::cerr << "Failed to run server " << ep.address().to_string() << ":" << ep.port() << ": " << e.code().message()
+                      << std::endl;
+        }
         exit(1);
     }
 
@@ -56,7 +35,7 @@ auto brb::Engine::run(const run_opts &opts) -> awaitable<void> {
     if (!opts.cancellation_signals.empty())
         asio::co_spawn(io, async_cancel(opts.cancellation_signals), asio::detached);
 
-    std::cerr << "Server is running on http://" << opts.host << ":" << opts.port << std::endl;
+    std::cerr << "Server is running on http://" << ep.address().to_string() << ":" << ep.port() << std::endl;
 
     while (true) {
         auto ec     = beast::error_code();
@@ -64,13 +43,13 @@ auto brb::Engine::run(const run_opts &opts) -> awaitable<void> {
         if (ec)
             break;
 
-        asio::co_spawn(io, async_work(stream), asio::detached);
+        asio::co_spawn(io, async_work(stream, opts), asio::detached);
     }
 }
 
 bool brb::Engine::is_stopped() const {
     auto lock = std::unique_lock<std::mutex>(mtx);
-    return stoppped;
+    return stopped;
 }
 
 void brb::Engine::add(std::shared_ptr<tcp_stream> stream) {
@@ -95,19 +74,19 @@ void brb::Engine::remove(std::shared_ptr<ws_stream> stream) {
     ws_streams.erase(it, ws_streams.end());
 }
 
-auto brb::Engine::async_work(std::shared_ptr<tcp_stream> stream) -> awaitable<void> {
+auto brb::Engine::async_work(std::shared_ptr<tcp_stream> stream, const run_opts &opts) -> awaitable<void> {
     add(stream);
     defer _ = [&]() { remove(stream); };
 
     while (true) {
         {
             auto lock = std::unique_lock<std::mutex>(mtx);
-            if (stoppped)
+            if (stopped)
                 break;
         }
 
         try {
-            bool keep_alive = co_await handle(stream);
+            bool keep_alive = co_await handle(stream, opts.body_limit, opts.not_found);
             if (!keep_alive)
                 break;
         } catch (boost::system::system_error &e) {
@@ -134,7 +113,7 @@ void brb::Engine::close() {
     }
 
     auto lock = std::unique_lock<std::mutex>(mtx);
-    stoppped  = true;
+    stopped   = true;
 
     for (auto &s : streams) {
         s->close();

@@ -2,6 +2,7 @@ module;
 
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
+#include <boost/uuid.hpp>
 #include <filesystem>
 
 module brb.multipart;
@@ -10,6 +11,7 @@ module brb.multipart;
 struct BodyAppend {
     const char *data;
     size_t      len;
+    bool        ready = false;
 
     void operator()(std::string &body) {
         body.append(data, len);
@@ -19,6 +21,13 @@ struct BodyAppend {
         boost::beast::error_code ec;
         body.write(data, len, ec);
 
+        if (ec)
+            throw boost::beast::system_error(ec);
+
+        if (!ready)
+            return;
+
+        body.seek(0, ec);
         if (ec)
             throw boost::beast::system_error(ec);
     }
@@ -36,12 +45,10 @@ struct BodyRead {
 
         std::string temp;
         temp.resize(body.size(ec));
-
         if (ec)
             throw boost::beast::system_error(ec);
 
         body.read(temp.data(), temp.size(), ec);
-
         if (ec)
             throw boost::beast::system_error(ec);
 
@@ -65,13 +72,75 @@ struct BodyLen {
     }
 };
 
-std::string brb::multipart::Feeder::feed(std::string_view input) {
-    // Epilogue after the closing boundary is ignored.
-    if (state == MultipartState::Done) {
-        buffer.clear();
-        return {};
+struct BodyToString {
+    std::string operator()(std::string &body) {
+        return std::move(body);
     }
 
+    std::string operator()(brb::file &body) {
+        boost::beast::error_code ec;
+
+        std::string temp;
+        temp.resize(body.size(ec));
+        if (ec)
+            throw boost::beast::system_error(ec);
+
+        body.read(temp.data(), temp.size(), ec);
+        if (ec)
+            throw boost::beast::system_error(ec);
+
+        return temp;
+    }
+};
+
+struct BodyToFile {
+    const std::string &file_path;
+
+    brb::file operator()(std::string &body) {
+        auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
+        file.open(file_path.data(), boost::beast::file_mode::write, ec);
+        if (ec)
+            throw boost::system::system_error(ec);
+
+        file.write(body.data(), body.size(), ec);
+        if (ec)
+            throw boost::system::system_error(ec);
+
+        return std::move(file);
+    }
+
+    brb::file operator()(brb::file &body) {
+        auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
+        file.open(file_path.data(), boost::beast::file_mode::write, ec);
+        if (ec)
+            throw boost::system::system_error(ec);
+
+        size_t total = body.size(ec);
+        if (ec)
+            throw boost::system::system_error(ec);
+
+        char buffer[8192];
+
+        while (total > 0) {
+            size_t len = body.read(buffer, std::min(sizeof(buffer), total), ec);
+            if (ec)
+                throw boost::system::system_error(ec);
+
+            file.write(buffer, len, ec);
+            if (ec)
+                throw boost::system::system_error(ec);
+
+            if (len >= total)
+                break;
+
+            total -= len;
+        }
+
+        return std::move(file);
+    }
+};
+
+void brb::multipart::Feeder::feed(std::string_view input) {
     buffer.append(input);
     std::string filename;
 
@@ -82,77 +151,77 @@ std::string brb::multipart::Feeder::feed(std::string_view input) {
         // --------------------------------------------------------
         // Initial boundary.
         // --------------------------------------------------------
-        if (state == MultipartState::InitialBoundary) {
+        if (state == State::boundary) {
             if (buffer.size() < initial.size()) {
                 if (initial.compare(0, buffer.size(), buffer) != 0)
-                    return "Invalid initial multipart boundary: buffer = " + buffer;
+                    throw std::invalid_argument("Invalid initial multipart boundary: " + buffer);
 
-                return {};
+                return;
             }
 
             if (buffer.compare(0, initial.size(), initial) != 0)
-                return "Invalid initial multipart boundary: buffer = " + buffer;
+                throw std::invalid_argument("Invalid initial multipart boundary: " + buffer.substr(0, initial.size()));
 
             buffer.erase(0, initial.size());
 
             // The boundary is consumed, so we must not stay in this
             // state or the next call would look for it again.
-            state = MultipartState::BoundarySuffix;
+            state = State::suffix;
         }
 
         // --------------------------------------------------------
         // Suffix after the initial boundary: "--", CRLF or LF.
         // --------------------------------------------------------
-        if (state == MultipartState::BoundarySuffix) {
+        if (state == State::suffix) {
             if (buffer.empty())
-                return {};
+                return;
 
             if (buffer[0] == '-') {
                 if (buffer.size() < 2)
-                    return {};
+                    return;
 
                 if (buffer[1] != '-')
-                    return "Invalid initial multipart boundary suffix";
+                    throw std::invalid_argument("Invalid closing multipart boundary: expect '--' got '" + buffer + "'");
 
-                state = MultipartState::Done;
+                state = State::done;
                 buffer.clear();
-                return {};
+                return;
             }
 
             if (buffer[0] == '\n') {
                 buffer.erase(0, 1);
             } else if (buffer[0] == '\r') {
                 if (buffer.size() < 2)
-                    return {};
+                    return;
 
                 if (buffer[1] != '\n')
-                    return "Invalid initial multipart boundary suffix";
+                    throw std::invalid_argument("Invalid multipart boundary suffix, expect \\r\\n");
 
                 buffer.erase(0, 2);
             } else {
-                return "Invalid initial multipart boundary suffix";
+                throw std::invalid_argument("Invalid multipart boundary suffix, expect \\r\\n");
             }
 
-            state = MultipartState::Headers;
+            state = State::headers;
         }
 
         // --------------------------------------------------------
         // Part headers.
         // --------------------------------------------------------
-        if (state == MultipartState::Headers) {
+        if (state == State::headers) {
             if (buffer.empty())
-                return {};
+                return;
 
             if (buffer[0] == '\n') {
                 // Part with no headers.
                 buffer.erase(0, 1);
-                state = MultipartState::Body;
+                state = State::body;
             } else if (buffer[0] == '\r' && buffer.size() < 2) {
-                return {};
+                return;
             } else if (buffer.starts_with("\r\n")) {
                 // Part with no headers.
                 buffer.erase(0, 2);
-                state = MultipartState::Body;
+                state = State::body;
             } else {
                 auto        header_end     = buffer.find("\r\n\r\n");
                 std::size_t separator_size = 4;
@@ -165,7 +234,7 @@ std::string brb::multipart::Feeder::feed(std::string_view input) {
                 }
 
                 if (header_end == std::string::npos)
-                    return {};
+                    return;
 
                 std::string_view headers{buffer.data(), header_end};
 
@@ -186,7 +255,7 @@ std::string brb::multipart::Feeder::feed(std::string_view input) {
                         const auto colon = line.find(':');
 
                         if (colon == std::string_view::npos)
-                            return "Invalid multipart header: line = " + std::string(line);
+                            throw std::invalid_argument("Invalid multipart header: line = " + std::string(line));
 
                         auto name  = line.substr(0, colon);
                         auto value = line.substr(colon + 1);
@@ -208,7 +277,7 @@ std::string brb::multipart::Feeder::feed(std::string_view input) {
                 }
 
                 buffer.erase(0, header_end + separator_size);
-                state = MultipartState::Body;
+                state = State::body;
             }
         }
 
@@ -216,28 +285,23 @@ std::string brb::multipart::Feeder::feed(std::string_view input) {
         // Part body.
         // --------------------------------------------------------
         if (!filename.empty()) {
-            std::array<char, 32> pattern;
-            std::snprintf(pattern.data(), pattern.size(), "/tmp/brb-XXXXXX");
+            auto root = std::filesystem::temp_directory_path() / boost::uuids::to_string(boost::uuids::random_generator()());
+            std::filesystem::create_directories(root);
+            root_dir = root.string();
 
-            int fd = ::mkstemp(pattern.data());
-            if (fd == -1)
-                throw std::system_error(errno, std::generic_category());
+            auto path        = root / filename;
+            auto path_string = path.string();
 
-            ::close(fd);
-
-            brb::file                 f;
-            boost::system::error_code ec;
-            f.open(pattern.data(), boost::beast::file_mode::write, ec);
-
-            if (ec) {
-                ::unlink(pattern.data());
+            auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
+            file.open(path_string.data(), boost::beast::file_mode::write, ec);
+            if (ec)
                 throw boost::system::system_error(ec);
-            }
 
-            part.body = std::move(f);
+            created_files.push_back(path_string);
+            part.body = std::move(file);
         }
 
-        if (state == MultipartState::Body) {
+        if (state == State::body) {
             const auto pos = buffer.find(marker);
 
             if (pos == std::string::npos) {
@@ -252,46 +316,37 @@ std::string brb::multipart::Feeder::feed(std::string_view input) {
                     buffer.erase(0, n);
                 }
 
-                return {};
+                return;
             }
 
-            const auto suffix = pos + marker.size();
+            const auto suffix_pos = pos + marker.size();
 
             // Wait until we can determine whether this is a valid boundary.
-            if (suffix >= buffer.size())
-                return {};
+            if (suffix_pos >= buffer.size())
+                return;
 
-            const auto next = buffer[suffix];
-
-            bool        final_boundary = false;
-            std::size_t suffix_size    = 0;
+            const auto next = buffer[suffix_pos];
 
             if (next == '-') {
-                if (buffer.size() < suffix + 2)
-                    return {};
+                if (buffer.size() < suffix_pos + 2)
+                    return;
 
-                if (buffer[suffix + 1] != '-') {
+                if (buffer[suffix_pos + 1] != '-') {
                     // Not a valid boundary. Continue searching.
                     std::visit(BodyAppend{buffer.data(), pos + 1}, part.body);
                     buffer.erase(0, pos + 1);
                     continue;
                 }
-
-                final_boundary = true;
-                suffix_size    = 2;
             } else if (next == '\n') {
-                suffix_size = 1;
             } else if (next == '\r') {
-                if (buffer.size() < suffix + 2)
-                    return {};
+                if (buffer.size() < suffix_pos + 2)
+                    return;
 
-                if (buffer[suffix + 1] != '\n') {
+                if (buffer[suffix_pos + 1] != '\n') {
                     std::visit(BodyAppend{buffer.data(), pos + 1}, part.body);
                     buffer.erase(0, pos + 1);
                     continue;
                 }
-
-                suffix_size = 2;
             } else {
                 // Boundary-like text inside the actual body.
                 std::visit(BodyAppend{buffer.data(), pos + 1}, part.body);
@@ -301,33 +356,55 @@ std::string brb::multipart::Feeder::feed(std::string_view input) {
 
             // Exclude the framing newline from the part body.
             auto body_size = pos;
-
             if (body_size > 0 && buffer[body_size - 1] == '\r')
                 --body_size;
 
-            std::visit(BodyAppend{buffer.data(), body_size}, part.body);
+            std::visit(BodyAppend{buffer.data(), body_size, true}, part.body);
 
-            buffer.erase(0, suffix + suffix_size);
-
-            state = final_boundary ? MultipartState::Done : MultipartState::Headers;
-
-            if (final_boundary)
-                buffer.clear(); // discard epilogue
-
-            return "ok";
+            buffer.erase(0, suffix_pos);
+            state = State::ready; // must call consume() after this
+            return;
         }
 
         // --------------------------------------------------------
         // Done.
         // --------------------------------------------------------
-        if (state == MultipartState::Done)
-            return {};
+        if (state == State::done)
+            return;
 
-        return "Invalid multipart parser state";
+        throw std::invalid_argument("Invalid multipart parser state");
     }
 }
 
-size_t brb::multipart::Part::size(std::string_view boundary, bool more) const {
+// must be called when state == ready
+auto brb::multipart::Feeder::consume() -> Part {
+    auto ret = std::exchange(part, {});
+    state    = State::suffix;
+    feed("");
+    return ret;
+}
+
+void brb::multipart::Feeder::remove_created_files() {
+    for (auto &file : created_files) {
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+    }
+
+    if (!root_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(root_dir, ec);
+    }
+}
+
+std::string brb::multipart::Part::body_string() {
+    return std::visit(BodyToString{}, body);
+}
+
+brb::file brb::multipart::Part::body_file(const std::string &file_path) {
+    return std::visit(BodyToFile{file_path}, body);
+}
+
+size_t brb::multipart::Part::size(std::string_view boundary) const {
     size_t ret = 2 + boundary.size() + 2; // -- + boundary + crlf
 
     for (auto const &field : headers)
@@ -335,15 +412,12 @@ size_t brb::multipart::Part::size(std::string_view boundary, bool more) const {
 
     ret += 2 + std::visit(BodyLen{}, body) + 2; // crlf + body + crlf
 
-    if (!more)
-        ret = 2 + boundary.size() + 2 + 2; // -- + boundary + -- + crlf
-
     return ret;
 }
 
-std::string brb::multipart::Part::dump(std::string_view boundary, bool more) const {
+std::string brb::multipart::Part::dump(std::string_view boundary) const {
     std::string out;
-    out.reserve(size(boundary, more));
+    out.reserve(size(boundary));
 
     // Boundary line
     out += "--";
@@ -366,13 +440,6 @@ std::string brb::multipart::Part::dump(std::string_view boundary, bool more) con
     // Separator before the next part
     out += "\r\n";
 
-    if (!more) {
-        out += "--";
-        out += boundary;
-        out += "--";
-        out += "\r\n";
-    }
-
     return out;
 }
 
@@ -387,7 +454,7 @@ brb::multipart::value::operator Part() const {
     Part part;
     part.headers.set(field::content_disposition, content_disposition);
     part.headers.set(field::content_type, content_type);
-    part.body = std::move(value);
+    part.body = value;
 
     return part;
 }
@@ -411,9 +478,7 @@ brb::multipart::file::operator Part() const {
     std::string path_str = path.string();
     std::string ext_str  = path.extension().string();
 
-    brb::file                 file;
-    boost::system::error_code ec;
-
+    auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
     file.open(path_str.c_str(), file_mode::scan, ec);
     if (ec)
         throw boost::system::system_error(ec);
@@ -424,4 +489,12 @@ brb::multipart::file::operator Part() const {
     part.body = std::move(file);
 
     return part;
+}
+
+brb::multipart::form_value::operator Part() const {
+    return brb::multipart::value{"form-data", name, value, content_type};
+}
+
+brb::multipart::form_file::operator Part() const {
+    return brb::multipart::file{"form-data", path, name, filename, content_type};
 }

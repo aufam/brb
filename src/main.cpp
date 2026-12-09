@@ -1,12 +1,12 @@
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
+#include <iostream>
 
 import brb;
 import brb.gzip;
 import brb.static_files;
 import brb.multipart;
 import brb.sse;
-import fmt;
 import cpx;
 import cpx.cli11;
 
@@ -39,9 +39,15 @@ struct Args {
 };
 
 int main(int argc, char **argv) {
-    const auto args = cpx::cli11::parse<Args>("brb: Static file serving", argc, argv);
+    const auto app_desc = "brb: Static file serving";
+
+    const auto args = cpx::cli11::parse<Args>(app_desc, argc, argv);
     if (args.version) {
-        fmt::println("brb version {}", brb::version());
+        std::cout << "brb version " << brb::version() << std::endl;
+        return 0;
+    }
+    if (!args.serve.has_value()) {
+        std::cout << cpx::cli11::help<Args>(app_desc, argc, argv) << std::endl;
         return 0;
     }
 
@@ -50,25 +56,6 @@ int main(int argc, char **argv) {
     boost::asio::io_context io;
     brb::Engine             engine{io};
 
-    const auto logger = [](brb::Context &c) -> boost::asio::awaitable<void> {
-        const auto  ep  = c.stream->socket().remote_endpoint();
-        const auto &req = c.req();
-        fmt::println("[{}:{}] {} {}", ep.address().to_string(), ep.port(), req.method_string(), req.target());
-
-        try {
-            co_await c.next();
-        } catch (boost::system::system_error &e) {
-            fmt::println("[{}:{}] {}", ep.address().to_string(), ep.port(), e.code().message());
-            co_return;
-        } catch (std::exception &e) {
-            fmt::println("[{}:{}] {:?}", ep.address().to_string(), ep.port(), e.what());
-            co_return;
-        }
-
-        const auto &res = c.res();
-        fmt::println("[{}:{}] {} {}", ep.address().to_string(), ep.port(), (int)res.result(), res.reason());
-    };
-
     const auto static_files = brb::middlewares::static_files{
         .dir               = serve.directory,
         .spa               = true,
@@ -76,19 +63,13 @@ int main(int argc, char **argv) {
         .dotfiles          = true,
     };
 
-    engine.use(logger, static_files);
-
-    const auto request_reader = brb::middlewares::request_reader{
-        .string_body = true,
-    };
-
-    const auto gzip = brb::middlewares::gzip{};
+    engine.use(brb::middlewares::logger{}, brb::middlewares::recover{}, static_files);
 
     auto &api = engine.group("api");
 
-    api.use(request_reader, gzip);
+    api.use(brb::middlewares::gzip{});
 
-    api.route(brb::http::verb::get, "/products", [](brb::Context &c) -> brb::awaitable<void> {
+    api.GET("/products", [](brb::Context &c) -> brb::awaitable<void> {
         auto &body = c.response_string().body();
 
         body = "[";
@@ -101,12 +82,12 @@ int main(int argc, char **argv) {
         co_return;
     });
 
-    api.route(brb::verb::post, "/echo", [](brb::Context &c) -> brb::awaitable<void> {
+    api.POST("/echo", [](brb::Context &c) -> brb::awaitable<void> {
         c.response_string().body() = c.parser_string().get().body();
         co_return;
     });
 
-    engine.route(brb::http::verb::get, "/stream", [](brb::Context &c) -> brb::awaitable<void> {
+    engine.GET("/stream", [](brb::Context &c) -> brb::awaitable<void> {
         c.set_event_stream();
         brb::SSE sse;
 
@@ -119,7 +100,7 @@ int main(int argc, char **argv) {
         co_await c.write_chunk(sse.dump(), false);
     });
 
-    engine.route(brb::http::verb::get, "/multipart", [](brb::Context &c) -> brb::awaitable<void> {
+    engine.GET("/multipart", [](brb::Context &c) -> brb::awaitable<void> {
         const std::string boundary = "boundary";
         c.set_multipart_stream(boundary);
 
@@ -128,26 +109,15 @@ int main(int argc, char **argv) {
 
         // hello
         part = brb::multipart::value{.type = "inline", .name = "first_word", .value = "Hello"};
-        co_await w.write(part, true);
+        co_await w.write(part);
 
         // world
         part = brb::multipart::value{.type = "inline", .name = "second_word", .value = "World"};
-        co_await w.write(part, true);
+        co_await w.write(part);
 
         part = brb::multipart::file{.type = "atachment", .path = "README.md"};
-        co_await w.write(part, true);
+        co_await w.write(part, false);
     });
-
-    //
-    // engine.route(brb::http::verb::post, "/multipart", [](brb::Context &c) -> brb::awaitable<void> {
-    //     while (true) {
-    //         fmt::println("DEBUG:2");
-    //         auto part = co_await c.parse_multipart();
-    //         fmt::println("DEBUG:\n{}\n\n", part.body);
-    //         if (part.body.empty())
-    //             break;
-    //     }
-    // });
 
     const auto run_opts = brb::Engine::run_opts{
         .host                 = serve.host,

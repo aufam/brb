@@ -71,8 +71,7 @@ TEST(cors, middleware) {
         req.method(brb::verb::get);
         req.set(brb::field::origin, "https://example.com");
 
-        size_t n = c.match(r);
-        std::cout << n << " handlers\n";
+        r.match(c);
 
         brb::asio::io_context io;
         brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -93,8 +92,7 @@ TEST(cors, middleware) {
         req.set(brb::field::origin, "https://example.com");
         req.set(brb::field::access_control_request_method, "GET");
 
-        size_t n = c.match(r);
-        std::cout << n << " handlers\n";
+        r.match(c);
 
         brb::asio::io_context io;
         brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -115,8 +113,7 @@ TEST(cors, middleware) {
         req.set(brb::field::origin, "https://example.com");
         req.set(brb::field::access_control_request_method, "DELETE");
 
-        size_t n = c.match(r);
-        std::cout << n << " handlers\n";
+        r.match(c);
 
         brb::asio::io_context io;
         brb::asio::co_spawn(io, c.next(), brb::asio::detached);
@@ -135,8 +132,7 @@ TEST(cors, middleware) {
         auto &req = const_cast<brb::request_header &>(c.req());
         req.method(brb::verb::get);
 
-        size_t n = c.match(r);
-        std::cout << n << " handlers\n";
+        r.match(c);
 
         brb::asio::io_context io;
         brb::asio::co_spawn(io, c.next(), brb::asio::detached);

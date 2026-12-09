@@ -5,37 +5,75 @@ module;
 
 module brb.sse;
 
+std::string brb::SSE::dump() const {
+    if (event.empty() && data.empty())
+        return {};
+
+    std::string out;
+    out.reserve(6 + id.size() + 9 + event.size() + 8 + data.size() + 9 + 8 + 2);
+
+    if (!id.empty())
+        out += "id: " + id + "\r\n";
+
+    if (!event.empty())
+        out += "event: " + event + "\r\n";
+
+    if (!data.empty()) {
+        std::size_t pos = 0;
+        while (true) {
+            const auto end = data.find('\n', pos);
+            out += "data: ";
+            out.append(data, pos, end == std::string::npos ? end : end - pos);
+            out += "\r\n";
+
+            if (end == std::string::npos)
+                break;
+
+            pos = end + 1;
+        }
+    }
+
+    if (retry.has_value())
+        out += "retry: " + std::to_string(retry->count()) + "\r\n";
+
+    out += "\r\n";
+
+    return out;
+}
+
 void brb::SSEFeeder::feed(std::string_view input) {
     buffer.append(input);
 
     for (;;) {
-        auto pos = buffer.find('\n');
+        const auto pos = buffer.find('\n');
 
         if (pos == std::string::npos)
             return;
 
-        std::string_view line(buffer.data(), pos);
+        // Remove the processed line from the buffer.
+        std::string line_ = buffer.substr(0, pos);
+        buffer.erase(0, pos + 1);
+
+        std::string_view line = line_;
 
         // Handle CRLF.
         if (!line.empty() && line.back() == '\r')
             line.remove_suffix(1);
 
-        // Remove the processed line from the buffer.
-        buffer.erase(0, pos + 1);
-
         // An empty line terminates an event.
         if (line.empty()) {
-            if (!sse.data.empty()) {
+            if (sse.data.empty()) {
+                // TODO: Events without a data field are discarded?
+                // sse   = {};
+                // state = State::empty;
+                // continue;
+            } else {
                 // Remove the trailing newline added by the last data field.
                 sse.data.pop_back();
-                state = State::ready;
-                return;
             }
 
-            // Events without a data field are discarded.
-            sse   = {};
-            state = State::empty;
-            continue;
+            state = State::ready; // must call consume after this
+            return;
         }
 
         // Ignore comments.
@@ -58,15 +96,11 @@ void brb::SSEFeeder::feed(std::string_view input) {
         if (field == "data") {
             sse.data.append(value);
             sse.data.push_back('\n');
-            state = State::in_progress;
         } else if (field == "event") {
             sse.event = value;
-            state     = State::in_progress;
         } else if (field == "id") {
             if (value.find('\0') == std::string_view::npos)
                 sse.id = value;
-
-            state = State::in_progress;
         } else if (field == "retry") {
             // Parse only if entirely decimal.
             uint64_t retry = 0;
@@ -86,13 +120,18 @@ void brb::SSEFeeder::feed(std::string_view input) {
                 if (valid)
                     sse.retry = std::chrono::milliseconds(retry);
             }
-
-            state = State::in_progress;
+        } else {
+            continue;
         }
+
+        state = State::in_progress;
     }
 }
 
 auto brb::SSEFeeder::consume() -> SSE {
-    feed({});
-    return std::exchange(sse, {});
+    auto ret = std::exchange(sse, {});
+    state    = State::empty;
+    feed("");
+
+    return ret;
 }

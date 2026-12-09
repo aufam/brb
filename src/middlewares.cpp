@@ -71,14 +71,9 @@ auto brb::middlewares::require_content_type::operator()(Context &c) const -> awa
     co_await c.write_response();
 }
 
-void brb::middlewares::logger::log(Context &c, std::string_view msg) const {
-    const auto ep = c.stream->socket().remote_endpoint();
-    std::cerr << "[" << ep.address().to_string() << ":" << ep.port() << "] " << msg << std::endl;
-}
-
 auto brb::middlewares::logger::operator()(Context &c) const -> awaitable<void> {
     const auto &req = c.req();
-    log(c, std::string(req.method_string()) + " " + std::string(req.target()));
+    log(c, req.method_string(), req.target());
 
     using clock      = std::chrono::steady_clock;
     const auto start = clock::now();
@@ -88,7 +83,7 @@ auto brb::middlewares::logger::operator()(Context &c) const -> awaitable<void> {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start).count();
 
     const auto &res = c.res();
-    log(c, std::to_string(res.result_int()) + " " + std::string(res.reason()) + " (" + std::to_string(elapsed) + "ms)");
+    log(c, res.result_int(), res.reason(), "(" + std::to_string(elapsed) + "ms)");
 }
 
 auto brb::middlewares::recover::operator()(Context &c) const -> awaitable<void> {
@@ -102,10 +97,10 @@ auto brb::middlewares::recover::operator()(Context &c) const -> awaitable<void> 
         c.res().reason(e.code().message());
     } catch (std::exception &e) {
         c.res().result(status::internal_server_error);
-        std::cerr << "recover: " << e.what() << std::endl;
+        stream << "recover: " << e.what() << std::endl;
     } catch (...) {
         c.res().result(status::internal_server_error);
-        std::cerr << "recover: " << "unknown error" << std::endl;
+        stream << "recover: " << "unknown error" << std::endl;
     }
 }
 
