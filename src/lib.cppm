@@ -305,11 +305,8 @@ struct brb::Context {
     }
 
     std::string cookie(std::string_view name) const {
-        auto cookie = Cookie::parse(req()[field::cookie]);
-        if (cookie.name == name)
-            return cookie.value;
-
-        return "";
+        auto [_, params, __] = parse_options_header(req()[field::cookie], true);
+        return params[name];
     }
 
     void set_cookie(const Cookie &cookie) {
