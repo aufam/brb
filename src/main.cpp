@@ -60,7 +60,8 @@ int main(int argc, char **argv) {
         .dir               = serve.directory,
         .spa               = true,
         .directory_listing = true,
-        .dotfiles          = true,
+        .dotfiles          = false,
+        .upload            = true,
     };
 
     engine.use(brb::middlewares::logger{}, brb::middlewares::recover{}, static_files);
@@ -88,7 +89,7 @@ int main(int argc, char **argv) {
     });
 
     engine.GET("/stream", [](brb::Context &c) -> brb::awaitable<void> {
-        c.set_event_stream();
+        c.sse();
         brb::SSE sse;
 
         // hello
@@ -102,21 +103,38 @@ int main(int argc, char **argv) {
 
     engine.GET("/multipart", [](brb::Context &c) -> brb::awaitable<void> {
         const std::string boundary = "boundary";
-        c.set_multipart_stream(boundary);
+        c.multipart(boundary);
 
         brb::multipart::Writer w(boundary, c);
         brb::multipart::Part   part;
 
         // hello
-        part = brb::multipart::value{.type = "inline", .name = "first_word", .value = "Hello"};
+        part = brb::multipart::value{.type = "inline", .value = "Hello"};
         co_await w.write(part);
 
         // world
-        part = brb::multipart::value{.type = "inline", .name = "second_word", .value = "World"};
+        part = brb::multipart::value{.type = "inline", .value = "World"};
         co_await w.write(part);
 
-        part = brb::multipart::file{.type = "atachment", .path = "README.md"};
+        part = brb::multipart::file{.type = "attachment", .path = "README.md"};
         co_await w.write(part, false);
+    });
+
+    engine.POST("/multipart", [](brb::Context &c) -> brb::awaitable<void> {
+        brb::multipart::Reader r(c);
+
+        auto part = co_await r.get("image");
+
+        auto [type, name, filename] = part.disposition();
+        part.body_file(filename);
+
+        co_await c.HTML("ok");
+    });
+
+    engine.GET("/istream", [](brb::Context &c) -> brb::awaitable<void> {
+        std::cout << "input: ";
+        c.chunked(true);
+        co_await c.render_stream(std::cin, "text/plain");
     });
 
     const auto run_opts = brb::Engine::run_opts{

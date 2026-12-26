@@ -1,116 +1,59 @@
 #include <gtest/gtest.h>
-#include <boost/beast.hpp>
 
 import brb;
 
 TEST(accepts, empty_header_returns_false) {
-    brb::Context c;
-    EXPECT_FALSE(c.accepts("text/html"));
+    auto accept = brb::parse_accept_header("");
+    EXPECT_EQ(accept.quality("text/html"), 0);
 }
 
 TEST(accepts, exact_match) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept, "text/html");
-    EXPECT_TRUE(c.accepts("text/html"));
-    EXPECT_FALSE(c.accepts("application/json"));
+    auto accept = brb::parse_accept_header("text/html");
+    EXPECT_EQ(accept.quality("text/html"), 1);
+    EXPECT_EQ(accept.quality("application/json"), 0);
 }
 
 TEST(accepts, case_insensitive) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept, "TEXT/HTML");
-    EXPECT_TRUE(c.accepts("text/html"));
+    auto accept = brb::parse_accept_header("TEXT/HTML");
+    EXPECT_EQ(accept.quality("text/html"), 1);
 }
 
 TEST(accepts, type_wildcard_matches_subtype) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept, "application/*");
-    EXPECT_TRUE(c.accepts("application/json"));
-    EXPECT_TRUE(c.accepts("application/xml"));
-    EXPECT_FALSE(c.accepts("text/html"));
+    auto accept = brb::parse_accept_header("application/*");
+    EXPECT_EQ(accept.quality("application/json"), 1);
+    EXPECT_EQ(accept.quality("application/xml"), 1);
+    EXPECT_EQ(accept.quality("text/html"), 0);
 }
 
 TEST(accepts, star_star_matches_everything) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept, "*/*");
-    EXPECT_FALSE(c.accepts("text/html"));
-    EXPECT_FALSE(c.accepts("application/json"));
+    auto accept = brb::parse_accept_header("*/*");
+    EXPECT_EQ(accept.quality("application/json"), 1);
+    EXPECT_EQ(accept.quality("text/html"), 1);
+    EXPECT_EQ(accept.quality("id-ID"), 0);
 }
 
 TEST(accepts, q_zero_does_not_match) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept, "text/html;q=0");
-    EXPECT_FALSE(c.accepts("text/html"));
+    auto accept = brb::parse_accept_header("text/html;q=0");
+    EXPECT_EQ(accept.quality("text/html"), 0);
+    EXPECT_EQ(accept.best(), "");
 }
 
 TEST(accepts, q_zero_with_spaces) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept, "text/html ; q=0");
-    EXPECT_FALSE(c.accepts("text/html"));
+    auto accept = brb::parse_accept_header("text/html ; q=0");
+    EXPECT_EQ(accept.quality("text/html"), 0);
+    EXPECT_EQ(accept.best(), "");
 }
 
 TEST(accepts, multiple_values_one_matches) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept, "text/plain, text/html");
-    EXPECT_TRUE(c.accepts("text/html"));
-    EXPECT_FALSE(c.accepts("application/json"));
+    auto accept = brb::parse_accept_header("text/plain, text/html");
+    EXPECT_EQ(accept.quality("text/plain"), 1);
+    EXPECT_EQ(accept.quality("text/html"), 1);
+    EXPECT_EQ(accept.best(), "text/plain");
+    EXPECT_EQ((accept.best_match({"text/html", "text/plain"})), "text/html");
+    EXPECT_EQ((accept.best_match({"text/plain", "text/html"})), "text/plain");
 }
 
 TEST(accepts, q_zero_with_other_values) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept, "text/html;q=0, application/json");
-    EXPECT_FALSE(c.accepts("text/html"));
-    EXPECT_TRUE(c.accepts("application/json"));
-}
-
-TEST(accepts_encoding, empty_header_returns_false) {
-    brb::Context c;
-    EXPECT_FALSE(c.accepts_encoding("gzip"));
-}
-
-TEST(accepts_encoding, exact_match) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept_encoding, "gzip");
-    EXPECT_TRUE(c.accepts_encoding("gzip"));
-    EXPECT_FALSE(c.accepts_encoding("br"));
-}
-
-TEST(accepts_encoding, case_insensitive) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept_encoding, "GZIP");
-    EXPECT_TRUE(c.accepts_encoding("gzip"));
-}
-
-TEST(accepts_encoding, star_matches_everything) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept_encoding, "*");
-    EXPECT_TRUE(c.accepts_encoding("gzip"));
-    EXPECT_TRUE(c.accepts_encoding("br"));
-    EXPECT_TRUE(c.accepts_encoding("zstd"));
-}
-
-TEST(accepts_encoding, multiple_values) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept_encoding, "gzip, deflate");
-    EXPECT_TRUE(c.accepts_encoding("gzip"));
-    EXPECT_TRUE(c.accepts_encoding("deflate"));
-    EXPECT_FALSE(c.accepts_encoding("br"));
-}
-
-TEST(accepts_encoding, no_match) {
-    brb::Context c;
-    auto &req = const_cast<brb::request_header &>(c.req());
-    req.set(brb::http::field::accept_encoding, "gzip");
-    EXPECT_FALSE(c.accepts_encoding("br"));
+    auto accept = brb::parse_accept_header("text/*;q=1, text/html;q=0.5");
+    EXPECT_EQ((accept.best_match({"text/html", "text/plain"})), "text/plain");
 }

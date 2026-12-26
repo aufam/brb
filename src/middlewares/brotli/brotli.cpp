@@ -36,18 +36,45 @@ void brb::brotli::compress(std::string &body) {
     body = std::move(output);
 }
 
+void brb::brotli::decompress(std::string &body) {
+    if (body.empty())
+        return;
+
+    size_t      decoded_size = body.size() * 4;
+    std::string output(decoded_size, '\0');
+
+    auto result = BrotliDecoderDecompress(
+        body.size(), reinterpret_cast<const uint8_t *>(body.data()), &decoded_size, reinterpret_cast<uint8_t *>(output.data())
+    );
+
+    while (result == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
+        output.resize(output.size() * 2);
+        decoded_size = output.size();
+
+        result = BrotliDecoderDecompress(
+            body.size(), reinterpret_cast<const uint8_t *>(body.data()), &decoded_size, reinterpret_cast<uint8_t *>(output.data())
+        );
+    }
+
+    if (result != BROTLI_DECODER_RESULT_SUCCESS)
+        throw std::runtime_error("brotli: decompression failed");
+
+    output.resize(decoded_size);
+    body = std::move(output);
+}
+
 brb::awaitable<void> brb::middlewares::brotli::operator()(Context &c) const {
     if (c.is_encoded("br")) {
         auto &parser = c.parser_string();
         if (!parser.is_done())
-            co_await http::async_read(*c.stream, c.buffer, parser);
+            co_await async_read(*c.stream, c.buffer, parser);
 
         brb::brotli::decompress(parser.get().body());
     }
 
     co_await c.next();
 
-    if (c.res()[brb::http::field::content_encoding] != "")
+    if (c.res()[field::content_encoding] != "")
         co_return;
 
     if (!c.accepts_encoding("br"))
@@ -61,6 +88,6 @@ brb::awaitable<void> brb::middlewares::brotli::operator()(Context &c) const {
 
     brb::brotli::compress(res.body());
 
-    res.set(http::field::content_encoding, "br");
-    c.vary(http::field::accept_encoding);
+    res.set(field::content_encoding, "br");
+    c.vary(field::accept_encoding);
 }

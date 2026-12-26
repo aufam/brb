@@ -1,6 +1,8 @@
 module;
 
-#include <string_view>
+#include <boost/beast.hpp>
+#include <boost/uuid.hpp>
+#include <filesystem>
 
 module brb;
 
@@ -142,4 +144,103 @@ std::string_view brb::file_extension(std::string_view mime_type) {
     }
 
     return "bin";
+}
+
+auto brb::open_file(const std::string &path, boost::beast::file_mode mode) -> file {
+    auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
+    file.open(path.c_str(), mode, ec);
+    if (ec)
+        throw boost::system::system_error(ec);
+    return std::move(file);
+}
+
+auto brb::temp_file(const std::string &subdir) -> std::pair<file, std::string> {
+    auto dir = std::filesystem::temp_directory_path() / subdir;
+    std::filesystem::create_directories(dir);
+    auto path = dir / boost::uuids::to_string(boost::uuids::random_generator{}());
+    auto file = open_file(path.string(), boost::beast::file_mode::write_new);
+    return {std::move(file), path.string()};
+}
+
+void brb::close_file(brb::file &file) {
+    boost::system::error_code ec;
+    file.close(ec);
+    if (ec)
+        throw boost::system::system_error(ec);
+}
+
+void brb::copy_file(brb::file &from, brb::file &to) {
+    file_seek(from, 0);
+    file_seek(to, 0);
+
+    std::array<char, 8192> buffer;
+    for (auto sv = file_read_to(from, {.data = buffer.data(), .size = buffer.size()}); !sv.empty();
+         sv      = file_read_to(from, {.data = buffer.data(), .size = buffer.size()})) {
+        file_write(to, sv);
+    }
+}
+
+void brb::copy_file(brb::file &from, const std::string &dest, bool overwrite_existing) {
+    auto to = open_file(dest, overwrite_existing ? brb::file_mode::write : brb::file_mode::write_new);
+    copy_file(from, to);
+}
+
+void brb::file_write(brb::file &file, std::string_view data) {
+    boost::beast::error_code ec;
+    file.write(data.data(), data.size(), ec);
+    if (ec)
+        throw boost::beast::system_error(ec);
+}
+
+auto brb::file_read(const brb::file &file, size_t max) -> std::string {
+    std::string temp;
+    if (max == std::string::npos)
+        max = file_size(file) - file_pos(file);
+
+    temp.resize(max);
+
+    auto sv = file_read_to(file, {temp.data(), temp.size()});
+
+    temp.resize(sv.size());
+    return temp;
+}
+
+auto brb::file_read_to(const brb::file &file, buffer_view buffer) -> std::string_view {
+    if (buffer.data == nullptr || buffer.size == 0)
+        return "";
+
+    boost::beast::error_code ec;
+
+    auto len = file.read(buffer.data, buffer.size, ec);
+    if (ec)
+        throw boost::beast::system_error(ec);
+
+    return std::string_view{static_cast<const char *>(buffer.data), len};
+}
+
+void brb::file_seek(boost::beast::file &file, size_t offset) {
+    boost::beast::error_code ec;
+    file.seek(offset, ec);
+    if (ec)
+        throw boost::beast::system_error(ec);
+}
+
+size_t brb::file_size(const boost::beast::file &file) {
+    boost::beast::error_code ec;
+
+    auto ret = file.size(ec);
+    if (ec)
+        throw boost::beast::system_error(ec);
+
+    return ret;
+}
+
+size_t brb::file_pos(const boost::beast::file &file) {
+    boost::beast::error_code ec;
+
+    auto ret = file.pos(ec);
+    if (ec)
+        throw boost::beast::system_error(ec);
+
+    return ret;
 }

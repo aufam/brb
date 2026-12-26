@@ -2,44 +2,19 @@ module;
 
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
-#include <boost/url.hpp>
-#include <filesystem>
 
 module brb;
 namespace fs = std::filesystem;
 
-auto brb::middlewares::request_reader::operator()(Context &c) const -> awaitable<void> {
-    if (string_body) {
-        auto &parser = c.parser_string();
-        if (!parser.is_done())
-            co_await async_read(*c.stream, c.buffer, parser);
-
-        co_await c.next();
-    }
-
-    else if (file_body) {
-        fs::path dir = fs::temp_directory_path();
-        auto     id  = std::chrono::steady_clock::now().time_since_epoch().count();
-        fs::path tmp = dir / ("brb_temp_" + std::to_string(id) + ".tmp");
-        defer    _   = [&]() { fs::remove(tmp); };
-
-        const auto tmp_str = tmp.string();
-
-        auto &parser = c.parser_file(tmp_str);
-        if (!parser.is_done())
-            co_await async_read(*c.stream, c.buffer, parser);
-
-        co_await c.next();
-    }
-}
-
 auto brb::middlewares::require_method::operator()(Context &c) const -> awaitable<void> {
-    if (c.req().method() == method) {
-        co_await c.next();
-        co_return;
-    }
+    auto m = c.req().method();
+    for (auto mm : methods)
+        if (mm == m) {
+            co_await c.next();
+            co_return;
+        }
 
-    c.res().result(status::method_not_allowed);
+    c.status(status::method_not_allowed);
     if (on_not_allowed) {
         co_await on_not_allowed(c);
     }
@@ -165,7 +140,7 @@ auto brb::middlewares::cors::operator()(Context &c) const -> awaitable<void> {
             co_return;
         }
 
-        ParsedOptionsHeader p;
+        OptionsHeader p;
         do {
             p = parse_options_header(requested_headers);
             if (!p.value.empty() && !allowed_header(p.value)) {

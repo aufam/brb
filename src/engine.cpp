@@ -1,7 +1,6 @@
 module;
 
 #include <boost/asio.hpp>
-#include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/beast.hpp>
 #include <boost/url.hpp>
 

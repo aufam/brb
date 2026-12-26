@@ -177,10 +177,13 @@ export namespace brb::multipart {
 
         awaitable<std::optional<Part>> next();
 
+        awaitable<Part> get(std::string_view name);
+
     private:
         std::conditional_t<isSSL, ssl_stream, tcp_stream> &stream;
         flat_buffer                                       &flat_buffer;
         parser<isRequest, buffer_body>                    &parser;
+        std::unordered_map<std::string, Part>              parts;
     };
 
     template <bool isRequest>
@@ -286,6 +289,27 @@ auto brb::multipart::Reader<isSSL, isRequest>::next() -> awaitable<std::optional
 }
 
 template <bool isSSL, bool isRequest>
+auto brb::multipart::Reader<isSSL, isRequest>::get(std::string_view name) -> awaitable<Part> {
+    if (auto it = parts.find(std::string(name)); it != parts.end())
+        co_return std::move(it->second);
+
+    while (true) {
+        auto opart = co_await next();
+        if (!opart.has_value())
+            break;
+
+        auto &part          = *opart;
+        auto [_, pname, __] = part.disposition();
+        if (pname == name)
+            co_return std::move(part);
+
+        parts[pname] = std::move(part);
+    }
+
+    throw std::invalid_argument("no part named" + std::string(name));
+}
+
+template <bool isSSL, bool isRequest>
 auto brb::multipart::Writer<isSSL, isRequest>::write(const Part &part, bool more) const -> awaitable<void> {
     const std::string_view crlf = "\r\n", ddash = "--", colon = ": ";
 
@@ -316,20 +340,11 @@ auto brb::multipart::Writer<isSSL, isRequest>::write(const Part &part, bool more
 
     if (auto f = std::get_if<brb::file>(&part.body)) {
         auto &file = *f;
-
-        std::array<char, 64 * 1024> buf;
-        beast::error_code           ec;
-
-        for (;;) {
-            auto n = file.read(buf.data(), buf.size(), ec);
-            if (n != 0)
-                co_await write_chunk({buf.data(), n}, true);
-
-            if (ec)
-                throw beast::system_error(ec);
-
-            if (n == 0)
+        for (std::array<char, 64 * 1024> buf;;) {
+            auto sv = file_read_to(file, {buf.data(), buf.size()});
+            if (sv.empty())
                 break;
+            co_await write_chunk(sv, true);
         }
     } else {
         co_await write_chunk(std::get<std::string>(part.body), true);

@@ -82,7 +82,7 @@ TEST(sse, stream) {
 
     brb::Router r;
     r.GET("/sse", [&](brb::Context &c) -> brb::awaitable<void> {
-        c.set_event_stream();
+        c.sse();
         brb::SSEReader reader(c);
 
         brb::SSE sse;

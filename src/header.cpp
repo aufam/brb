@@ -1,12 +1,11 @@
 module;
 
-#include <string>
-#include <unordered_map>
+#include <boost/beast.hpp>
 
 module brb;
 
-brb::ParsedOptionsHeader brb::parse_options_header(std::string_view sv, bool no_value) noexcept {
-    ParsedOptionsHeader result;
+brb::OptionsHeader brb::parse_options_header(std::string_view sv, bool no_value) noexcept {
+    OptionsHeader result;
 
     auto skip_ows = [&] {
         while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
@@ -184,4 +183,163 @@ brb::ParsedOptionsHeader brb::parse_options_header(std::string_view sv, bool no_
     }
 
     return result;
+}
+
+auto brb::parse_accept_header(std::string_view header) -> AcceptHeader {
+    AcceptHeader ret;
+    while (!header.empty()) {
+        auto [value, params, next] = parse_options_header(header);
+        header                     = next;
+
+        auto  s = params["q"];
+        float q = 0.0;
+
+        if (s.empty()) {
+            q = 1;
+            ret.entries.push_back({value, q});
+            continue;
+        }
+
+        if (s.front() != '0' && s.front() != '1')
+            throw std::invalid_argument("Invalid quality value");
+
+        if (s.size() == 1) {
+            q = s.front() - '0';
+            ret.entries.push_back({value, q});
+            continue;
+        }
+
+        if (s[1] != '.' || s.size() > 5)
+            throw std::invalid_argument("Invalid quality value");
+
+        float divisor = 10.0;
+
+        for (char c : s.substr(2)) {
+            if (!std::isdigit(static_cast<unsigned char>(c)))
+                throw std::invalid_argument("Invalid quality value");
+
+            if (s.front() == '1' && c != '0')
+                throw std::invalid_argument("Invalid quality value");
+
+            q += (c - '0') / divisor;
+            divisor *= 10.0;
+        }
+
+        ret.entries.push_back({value, q});
+    }
+
+    std::ranges::sort(ret.entries, std::ranges::greater{}, &AcceptHeader::Entry::quality);
+
+    return ret;
+}
+
+auto brb::AcceptHeader::quality(std::string_view sv) const -> float {
+    const auto npos     = std::string_view::npos;
+    auto       sv_pos   = sv.find("/");
+    float      fallback = 0;
+    int        level    = 0; // confidence level
+
+    for (auto [v, q] : entries) { // already sorted by quality
+        if (v.empty())
+            continue;
+
+        if (iequals(sv, v))
+            return q;
+
+        auto pos = v.find("/");
+        if (level < 1 && v == "*") {
+            fallback = q;
+            level    = 1;
+        } else if (level < 2 && v == "*/*" && sv_pos != npos) {
+            fallback = q;
+            level    = 2;
+        } else if (level < 3 && v.ends_with("/*") && pos == sv_pos && v.substr(0, pos) == sv.substr(0, pos)) {
+            fallback = q;
+            level    = 3;
+        }
+    }
+
+    return fallback;
+}
+
+auto brb::AcceptHeader::best_match(std::vector<std::string_view> matches, std::string_view fallback) const -> std::string_view {
+    float best_q = 0;
+    auto  best   = fallback;
+
+    for (auto sv : matches) {
+        auto q = quality(sv);
+
+        if (q > best_q) {
+            best_q = q;
+            best   = sv;
+        }
+    }
+
+    return best;
+}
+
+std::string_view brb::trim(std::string_view value) {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
+
+    return value;
+}
+
+bool brb::iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size())
+        return false;
+
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static void header_append(brb::response_header &res, brb::field field, std::string_view value) {
+    auto val = res[field];
+    if (val.empty()) {
+        res.set(field, value);
+    } else {
+        res.set(field, std::string(val) + ", " + std::string(value));
+    }
+}
+
+std::vector<std::string_view> brb::Context::content_encoding() const {
+    std::vector<std::string_view> ret;
+    for (std::string_view h = req()[field::content_encoding]; !h.empty();) {
+        auto [value, params, next] = parse_options_header(h);
+        ret.push_back(value);
+        h = next;
+    }
+
+    return ret;
+}
+
+bool brb::Context::is_encoded(std::string_view encoding) const {
+    for (std::string_view h = req()[field::content_encoding]; !h.empty();) {
+        auto [value, params, next] = parse_options_header(h);
+        if (iequals(value, encoding))
+            return true;
+        h = next;
+    }
+
+    return false;
+}
+
+auto brb::Context::content_encoding(std::string_view value) -> Context & {
+    header_append(res(), field::content_encoding, value);
+    return *this;
+}
+
+auto brb::Context::vary(std::string_view value) -> Context & {
+    header_append(res(), field::vary, value);
+    return *this;
 }

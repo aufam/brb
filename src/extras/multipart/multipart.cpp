@@ -4,6 +4,7 @@ module;
 #include <boost/beast.hpp>
 #include <boost/uuid.hpp>
 #include <filesystem>
+#include <iostream>
 
 module brb.multipart;
 
@@ -18,18 +19,9 @@ struct BodyAppend {
     }
 
     void operator()(brb::file &body) {
-        boost::beast::error_code ec;
-        body.write(data, len, ec);
-
-        if (ec)
-            throw boost::beast::system_error(ec);
-
-        if (!ready)
-            return;
-
-        body.seek(0, ec);
-        if (ec)
-            throw boost::beast::system_error(ec);
+        brb::file_write(body, {data, len});
+        if (ready)
+            brb::file_seek(body, 0);
     }
 };
 
@@ -41,18 +33,8 @@ struct BodyRead {
     }
 
     void operator()(const brb::file &body) {
-        boost::beast::error_code ec;
-
-        std::string temp;
-        temp.resize(body.size(ec));
-        if (ec)
-            throw boost::beast::system_error(ec);
-
-        body.read(temp.data(), temp.size(), ec);
-        if (ec)
-            throw boost::beast::system_error(ec);
-
-        out += temp;
+        brb::file_seek(const_cast<brb::file &>(body), 0);
+        out += brb::file_read(body);
     }
 };
 
@@ -62,13 +44,7 @@ struct BodyLen {
     }
 
     size_t operator()(const brb::file &body) {
-        boost::beast::error_code ec;
-
-        auto ret = body.size(ec);
-        if (ec)
-            throw boost::beast::system_error(ec);
-
-        return ret;
+        return brb::file_size(body);
     }
 };
 
@@ -78,18 +54,8 @@ struct BodyToString {
     }
 
     std::string operator()(brb::file &body) {
-        boost::beast::error_code ec;
-
-        std::string temp;
-        temp.resize(body.size(ec));
-        if (ec)
-            throw boost::beast::system_error(ec);
-
-        body.read(temp.data(), temp.size(), ec);
-        if (ec)
-            throw boost::beast::system_error(ec);
-
-        return temp;
+        brb::file_seek(body, 0);
+        return brb::file_read(body);
     }
 };
 
@@ -97,46 +63,18 @@ struct BodyToFile {
     const std::string &file_path;
 
     brb::file operator()(std::string &body) {
-        auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
-        file.open(file_path.data(), boost::beast::file_mode::write, ec);
-        if (ec)
-            throw boost::system::system_error(ec);
-
-        file.write(body.data(), body.size(), ec);
-        if (ec)
-            throw boost::system::system_error(ec);
-
-        return std::move(file);
+        auto file = brb::open_file(file_path, brb::file_mode::write);
+        brb::file_write(file, body);
+        return file;
     }
 
     brb::file operator()(brb::file &body) {
-        auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
-        file.open(file_path.data(), boost::beast::file_mode::write, ec);
-        if (ec)
-            throw boost::system::system_error(ec);
-
-        size_t total = body.size(ec);
-        if (ec)
-            throw boost::system::system_error(ec);
-
-        char buffer[8192];
-
-        while (total > 0) {
-            size_t len = body.read(buffer, std::min(sizeof(buffer), total), ec);
-            if (ec)
-                throw boost::system::system_error(ec);
-
-            file.write(buffer, len, ec);
-            if (ec)
-                throw boost::system::system_error(ec);
-
-            if (len >= total)
-                break;
-
-            total -= len;
-        }
-
-        return std::move(file);
+        std::cout << "DEBUG " << __FILE__ << ":" << __LINE__ << std::endl;
+        auto file = brb::open_file(file_path, brb::file_mode::write_new);
+        std::cout << "DEBUG " << __FILE__ << ":" << __LINE__ << std::endl;
+        brb::copy_file(body, file);
+        std::cout << "DEBUG " << __FILE__ << ":" << __LINE__ << std::endl;
+        return file;
     }
 };
 
@@ -285,19 +223,16 @@ void brb::multipart::Feeder::feed(std::string_view input) {
         // Part body.
         // --------------------------------------------------------
         if (!filename.empty()) {
-            auto root = std::filesystem::temp_directory_path() / boost::uuids::to_string(boost::uuids::random_generator()());
-            std::filesystem::create_directories(root);
-            root_dir = root.string();
+            if (root_dir.empty()) {
+                auto root = std::filesystem::temp_directory_path() / boost::uuids::to_string(boost::uuids::random_generator()());
+                std::filesystem::create_directories(root);
+                root_dir = root.string();
+            }
 
-            auto path        = root / filename;
-            auto path_string = path.string();
+            auto path = root_dir + "/" + filename;
+            auto file = open_file(path, file_mode::write);
 
-            auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
-            file.open(path_string.data(), boost::beast::file_mode::write, ec);
-            if (ec)
-                throw boost::system::system_error(ec);
-
-            created_files.push_back(path_string);
+            created_files.push_back(path);
             part.body = std::move(file);
         }
 
@@ -478,14 +413,11 @@ brb::multipart::file::operator Part() const {
     std::string path_str = path.string();
     std::string ext_str  = path.extension().string();
 
-    auto [file, ec] = std::pair<brb::file, boost::system::error_code>{};
-    file.open(path_str.c_str(), file_mode::scan, ec);
-    if (ec)
-        throw boost::system::system_error(ec);
+    auto file = open_file(path_str, file_mode::scan);
 
     Part part;
     part.headers.set(field::content_disposition, content_disposition);
-    part.headers.set(field::content_type, content_type.empty() ? brb::mime_type(ext_str) : content_type);
+    part.headers.set(field::content_type, content_type.empty() ? mime_type(ext_str) : content_type);
     part.body = std::move(file);
 
     return part;
