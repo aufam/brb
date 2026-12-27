@@ -416,6 +416,7 @@ static std::string index(std::string_view uri, const std::vector<DirectoryEntry>
 
     return body;
 }
+
 auto brb::middlewares::static_files::operator()(Context &c) const -> awaitable<void> {
     auto &opts = *this;
 

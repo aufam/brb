@@ -69,11 +69,8 @@ struct BodyToFile {
     }
 
     brb::file operator()(brb::file &body) {
-        std::cout << "DEBUG " << __FILE__ << ":" << __LINE__ << std::endl;
         auto file = brb::open_file(file_path, brb::file_mode::write_new);
-        std::cout << "DEBUG " << __FILE__ << ":" << __LINE__ << std::endl;
         brb::copy_file(body, file);
-        std::cout << "DEBUG " << __FILE__ << ":" << __LINE__ << std::endl;
         return file;
     }
 };
